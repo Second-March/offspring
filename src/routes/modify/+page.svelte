@@ -722,12 +722,22 @@
         <option value="4:3">4:3</option>
       </select>
     </label>
+    <!-- The crop fields commit on `change` (blur / Enter), not per
+         keystroke: the setters clamp W/H to a 16px minimum, and with
+         the box re-rendering from the clamped state a typed "1" became
+         "16" before the user could finish "1920". Each handler writes
+         the clamped result back into its box, since Svelte leaves the
+         DOM alone when the stored number didn't change. -->
     <label class="control">
       <span>X</span>
       <input
         type="number" min="0" step="1"
         value={cropX}
-        oninput={(e) => setX(parseInt((e.currentTarget as HTMLInputElement).value, 10) || 0)}
+        onchange={(e) => {
+          const el = e.currentTarget as HTMLInputElement;
+          setX(parseInt(el.value, 10) || 0);
+          el.value = String(cropX);
+        }}
       />
     </label>
     <label class="control">
@@ -735,7 +745,11 @@
       <input
         type="number" min="0" step="1"
         value={cropY}
-        oninput={(e) => setY(parseInt((e.currentTarget as HTMLInputElement).value, 10) || 0)}
+        onchange={(e) => {
+          const el = e.currentTarget as HTMLInputElement;
+          setY(parseInt(el.value, 10) || 0);
+          el.value = String(cropY);
+        }}
       />
     </label>
     <label class="control">
@@ -743,7 +757,11 @@
       <input
         type="number" min="16" step="1"
         value={cropW}
-        oninput={(e) => setW(parseInt((e.currentTarget as HTMLInputElement).value, 10) || 16)}
+        onchange={(e) => {
+          const el = e.currentTarget as HTMLInputElement;
+          setW(parseInt(el.value, 10) || 16);
+          el.value = String(cropW);
+        }}
       />
     </label>
     <label class="control">
@@ -751,7 +769,11 @@
       <input
         type="number" min="16" step="1"
         value={cropH}
-        oninput={(e) => setH(parseInt((e.currentTarget as HTMLInputElement).value, 10) || 16)}
+        onchange={(e) => {
+          const el = e.currentTarget as HTMLInputElement;
+          setH(parseInt(el.value, 10) || 16);
+          el.value = String(cropH);
+        }}
       />
     </label>
     <button class="ghost reset" onclick={resetCrop} title="Reset to full frame">Reset</button>

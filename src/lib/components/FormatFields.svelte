@@ -23,6 +23,36 @@
     if (!Number.isFinite(n)) return null;
     return Math.min(max, Math.max(min, n));
   }
+
+  // Clamping used to run on every keystroke, and because the box renders
+  // from the clamped state, a partial entry outside the range was
+  // rewritten under the cursor: typing "1" into a width field (min 2)
+  // became "2", so "1920" came out as "2920", and a palette field (min 8)
+  // could never be typed as 16 or 64. Clearing a required field with
+  // Backspace snapped it straight back to the fallback. These helpers
+  // run on `change` instead — blur or Enter on a number input — so the
+  // user finishes typing before anything is clamped.
+  //
+  // The result is written back into the box explicitly: Svelte only
+  // re-renders `value` when the stored number changes, so a "1" clamped
+  // to an already-stored 2 would otherwise stay on screen as "1".
+  function commitInt(
+    e: Event, min: number, max: number, fallback: number, apply: (v: number) => void,
+  ) {
+    const el = e.currentTarget as HTMLInputElement;
+    const v = clampInt(el.value, min, max, fallback);
+    apply(v);
+    el.value = String(v);
+  }
+
+  function commitIntOrNull(
+    e: Event, min: number, max: number, apply: (v: number | null) => void,
+  ) {
+    const el = e.currentTarget as HTMLInputElement;
+    const v = clampIntOrNull(el.value, min, max);
+    apply(v);
+    el.value = v == null ? "" : String(v);
+  }
   import { getPlatform } from "$lib/api";
   let { preset }: { preset: Preset } = $props();
 
@@ -82,10 +112,7 @@
     <input
       type="number"
       value={preset.width ?? ""}
-      oninput={(e) => {
-        const v = (e.currentTarget as HTMLInputElement).value;
-        preset.width = clampIntOrNull(v, 2, 16384);
-      }}
+      onchange={(e) => commitIntOrNull(e, 2, 16384, (v) => (preset.width = v))}
       placeholder="auto"
     />
   </div>
@@ -94,10 +121,7 @@
     <input
       type="number"
       value={preset.height ?? ""}
-      oninput={(e) => {
-        const v = (e.currentTarget as HTMLInputElement).value;
-        preset.height = clampIntOrNull(v, 2, 16384);
-      }}
+      onchange={(e) => commitIntOrNull(e, 2, 16384, (v) => (preset.height = v))}
       placeholder="auto"
     />
   </div>
@@ -115,10 +139,7 @@
         min="1"
         max="100"
         value={preset.fps ?? ""}
-        oninput={(e) => {
-          const v = (e.currentTarget as HTMLInputElement).value;
-          preset.fps = clampIntOrNull(v, 1, 100);
-        }}
+        onchange={(e) => commitIntOrNull(e, 1, 100, (v) => (preset.fps = v))}
         placeholder="keep source"
       />
       <span class="hint">
@@ -188,10 +209,7 @@
       <input
         type="number"
         value={preset.fps ?? ""}
-        oninput={(e) => {
-          const v = (e.currentTarget as HTMLInputElement).value;
-          preset.fps = clampIntOrNull(v, 1, 240);
-        }}
+        onchange={(e) => commitIntOrNull(e, 1, 240, (v) => (preset.fps = v))}
         placeholder="keep source"
       />
     </div>
@@ -227,10 +245,7 @@
         min="1"
         step="1"
         value={preset.target_max_mb ?? ""}
-        oninput={(e) => {
-          const v = (e.currentTarget as HTMLInputElement).value;
-          preset.target_max_mb = clampIntOrNull(v, 1, 100000);
-        }}
+        onchange={(e) => commitIntOrNull(e, 1, 100000, (v) => (preset.target_max_mb = v))}
         placeholder="no limit"
       />
     </div>
@@ -307,10 +322,7 @@
           max={q.max}
           step="1"
           value={preset.image_quality ?? q.default}
-          oninput={(e) => {
-            const v = (e.currentTarget as HTMLInputElement).value;
-            preset.image_quality = clampIntOrNull(v, q.min, q.max);
-          }}
+          onchange={(e) => commitInt(e, q.min, q.max, q.default, (v) => (preset.image_quality = v))}
         />
       </div>
     {/if}
@@ -337,9 +349,7 @@
         min="8"
         max="256"
         value={preset.palette_colors ?? 128}
-        oninput={(e) => {
-          preset.palette_colors = clampInt((e.currentTarget as HTMLInputElement).value, 8, 256, 128);
-        }}
+        onchange={(e) => commitInt(e, 8, 256, 128, (v) => (preset.palette_colors = v))}
       />
     </div>
     <div>
@@ -360,9 +370,7 @@
           min="1"
           max="5"
           value={preset.bayer_scale ?? 3}
-          oninput={(e) => {
-            preset.bayer_scale = clampInt((e.currentTarget as HTMLInputElement).value, 1, 5, 3);
-          }}
+          onchange={(e) => commitInt(e, 1, 5, 3, (v) => (preset.bayer_scale = v))}
         />
       </div>
     {/if}
@@ -426,9 +434,7 @@
         min="0"
         max="51"
         value={preset.crf ?? 23}
-        oninput={(e) => {
-          preset.crf = clampInt((e.currentTarget as HTMLInputElement).value, 0, 51, 23);
-        }}
+        onchange={(e) => commitInt(e, 0, 51, 23, (v) => (preset.crf = v))}
       />
     </div>
     <div>
