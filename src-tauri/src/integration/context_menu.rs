@@ -10,12 +10,12 @@
 //!   Icon                   = "<exe>,0"
 //!   MultiSelectModel       = "Single"
 //!   AppliesTo              = <not a document, archive, program, ...>
-//!   ExtendedSubCommandsKey = "Offspring.SubCommands.Tools"
+//!   ExtendedSubCommandsKey = "Offspring.Menu.Tools"
 //!
 //! HKCU\Software\Classes\AllFilesystemObjects\shell\OffspringTools   several files
 //!   (same, except)
 //!   MultiSelectModel       = "Player"
-//!   ExtendedSubCommandsKey = "Offspring.SubCommands.Tools.Several"
+//!   ExtendedSubCommandsKey = "Offspring.Menu.Tools.Several"
 //!
 //! HKCU\Software\Classes\<ExtendedSubCommandsKey>\shell\NN_<verb>
 //!   MUIVerb          = "<label>"
@@ -117,10 +117,14 @@ const ROOT_VERB_PRESETS: &str = "OffspringStudioPresets";
 #[cfg(feature = "studio")]
 const ROOT_VERB_TOOLS: &str = "OffspringStudioTools";
 
+// Not `Offspring.SubCommands.*`, which is what Standard used up to 0.5.5:
+// every Studio up to 0.5.5 deletes `Offspring.SubCommands.Tools` whenever it
+// syncs. Someone with both who updates only Standard would keep losing the
+// Tools flyout, so it has to live where an old Studio doesn't look.
 #[cfg(not(feature = "studio"))]
-const SUB_KEY_NAME_PRESETS: &str = "Offspring.SubCommands.Presets";
+const SUB_KEY_NAME_PRESETS: &str = "Offspring.Menu.Presets";
 #[cfg(not(feature = "studio"))]
-const SUB_KEY_NAME_TOOLS: &str = "Offspring.SubCommands.Tools";
+const SUB_KEY_NAME_TOOLS: &str = "Offspring.Menu.Tools";
 #[cfg(feature = "studio")]
 const SUB_KEY_NAME_PRESETS: &str = "OffspringStudio.SubCommands.Presets";
 #[cfg(feature = "studio")]
@@ -468,8 +472,7 @@ fn remove_menus(classes: &RegKey) {
     let remove = |path: String| {
         let _ = classes.delete_subkey_all(path);
     };
-    // Current layout. The one before it used the same keys, minus those
-    // for several files.
+    // Current layout.
     for verb in [ROOT_VERB_PRESETS, ROOT_VERB_TOOLS] {
         remove(format!(r"*\shell\{verb}"));
         remove(format!(r"AllFilesystemObjects\shell\{verb}"));
@@ -478,12 +481,14 @@ fn remove_menus(classes: &RegKey) {
         remove(sub_key.to_string());
         remove(format!("{sub_key}{SEVERAL}"));
     }
-    // Layouts from before the Studio build existed. Standard only: these
-    // used to be removed by both, and since `Offspring.SubCommands.Tools`
-    // is a key Standard still uses, every Studio sync emptied the Tools
-    // flyout of a Standard install next to it.
+    // Earlier layouts. Standard only: they are all Standard's, and Studio
+    // removing them as well is what emptied the Tools flyout of a Standard
+    // install next to it.
     #[cfg(not(feature = "studio"))]
     {
+        // Two entries, up to 0.5.5
+        remove("Offspring.SubCommands.Presets".to_string());
+        remove("Offspring.SubCommands.Tools".to_string());
         // Single top-level layout (everything under one Offspring entry)
         remove(format!(r"*\shell\{LEGACY_ROOT_VERB}"));
         remove(LEGACY_SUB_KEY_NAME.to_string());
@@ -590,6 +595,8 @@ mod tests {
         for old in [
             r"*\shell\Offspring\x",
             r"Offspring.SubCommands\shell\01_x",
+            r"Offspring.SubCommands.Presets\shell\01_x",
+            r"Offspring.SubCommands.Tools\shell\01_x",
             r"*\shell\OffspringMerge\command",
             r"*\shell\OffspringCompare\command",
         ] {
@@ -604,7 +611,7 @@ mod tests {
         };
         // Studio must not touch the keys of a Standard install.
         let studio = cfg!(feature = "studio");
-        assert_eq!(left("").len(), if studio { 3 } else { 2 }, "{:?}", left(""));
+        assert_eq!(left("").len(), if studio { 5 } else { 2 }, "{:?}", left(""));
         assert_eq!(left(r"*\shell").len(), if studio { 4 } else { 1 });
         assert!(left(r"*\shell").contains(&"Anchorpoint".to_string()));
         assert!(left(r"AllFilesystemObjects\shell").is_empty());
@@ -613,16 +620,54 @@ mod tests {
     #[test]
     fn studio_and_standard_keep_out_of_each_others_keys() {
         let c = Classes::new("variants");
-        let others = if cfg!(feature = "studio") { "Offspring" } else { "OffspringStudio" };
+        let (verb, menus): (_, &[&str]) = if cfg!(feature = "studio") {
+            ("Offspring", &["Offspring.Menu", "Offspring.SubCommands"])
+        } else {
+            ("OffspringStudio", &["OffspringStudio.SubCommands"])
+        };
         for key in ["Presets", "Tools"] {
-            c.0.create_subkey(format!(r"*\shell\{others}{key}")).unwrap();
-            c.0.create_subkey(format!(r"{others}.SubCommands.{key}\shell")).unwrap();
+            c.0.create_subkey(format!(r"*\shell\{verb}{key}")).unwrap();
+            for menu in menus {
+                c.0.create_subkey(format!(r"{menu}.{key}\shell")).unwrap();
+            }
         }
         remove_menus(&c.0);
         assert_eq!(c.rows("*").len(), 2);
         for key in ["Presets", "Tools"] {
-            assert!(c.0.open_subkey(format!("{others}.SubCommands.{key}")).is_ok(), "{key}");
+            for menu in menus {
+                assert!(c.0.open_subkey(format!("{menu}.{key}")).is_ok(), "{menu}.{key}");
+            }
         }
+    }
+
+    /// What Studio 0.5.5 deletes each time it syncs. That one is out there
+    /// and can't be fixed, so a Standard install has to survive it.
+    #[test]
+    #[cfg(not(feature = "studio"))]
+    fn a_0_5_5_studio_cannot_break_this_menu() {
+        let c = written("old-studio");
+        let (presets, tools) = (c.rows(SUB_KEY_NAME_PRESETS), c.rows(SUB_KEY_NAME_TOOLS));
+        for path in [
+            r"*\shell\OffspringStudioPresets",
+            r"*\shell\OffspringStudioTools",
+            "OffspringStudio.SubCommands.Presets",
+            "OffspringStudio.SubCommands.Tools",
+            r"*\shell\Offspring",
+            "Offspring.SubCommands",
+            "Offspring.SubCommands.Tools",
+            r"*\shell\OffspringMerge",
+            r"*\shell\OffspringCompare",
+        ] {
+            let _ = c.0.delete_subkey_all(path);
+        }
+        for verb in [ROOT_VERB_PRESETS, ROOT_VERB_TOOLS] {
+            for level in ["*", "AllFilesystemObjects"] {
+                let sub_key = c.value(&format!(r"{level}\shell\{verb}"), "ExtendedSubCommandsKey").unwrap();
+                assert!(!c.rows(&sub_key).is_empty(), "{sub_key}");
+            }
+        }
+        assert_eq!(c.rows(SUB_KEY_NAME_PRESETS), presets);
+        assert_eq!(c.rows(SUB_KEY_NAME_TOOLS), tools);
     }
 
     #[test]

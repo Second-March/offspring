@@ -55,6 +55,10 @@ reg delete "HKCU\Software\Classes\*\shell\OffspringPresets"                     
 reg delete "HKCU\Software\Classes\*\shell\OffspringTools"                       /f >nul 2>&1
 reg delete "HKCU\Software\Classes\AllFilesystemObjects\shell\OffspringPresets"  /f >nul 2>&1
 reg delete "HKCU\Software\Classes\AllFilesystemObjects\shell\OffspringTools"    /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.Menu.Presets"                       /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.Menu.Presets.Several"               /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.Menu.Tools"                         /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.Menu.Tools.Several"                 /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Offspring.SubCommands.Presets"                /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Offspring.SubCommands.Presets.Several"        /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Offspring.SubCommands.Tools"                  /f >nul 2>&1
