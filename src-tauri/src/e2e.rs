@@ -48,12 +48,33 @@ impl Bench {
 
     fn encode(&self, input: EncodeInput, preset: &Preset) -> (PathBuf, Vec<ProgressEvent>) {
         let mut events = Vec::new();
-        let duration = input.duration_hint(&self.ffmpeg);
-        let out = encode_file(&self.ffmpeg, &input, preset, &Settings::default(), duration, 1, 1, |e| {
-            events.push(e)
-        })
-        .unwrap();
+        let out = self.try_encode(input, preset, |e| events.push(e)).unwrap();
         (out, events)
+    }
+
+    fn try_encode(
+        &self,
+        input: EncodeInput,
+        preset: &Preset,
+        on_progress: impl FnMut(ProgressEvent),
+    ) -> anyhow::Result<PathBuf> {
+        let duration = input.duration_hint(&self.ffmpeg);
+        encode_file(&self.ffmpeg, &input, preset, &Settings::default(), duration, 1, 1, on_progress)
+    }
+
+    /// The sentence a refused encode shows the user.
+    fn refusal(&self, input: &Path, preset: &Preset) -> String {
+        self.try_encode(EncodeInput::File(input.to_path_buf()), preset, |_| {}).unwrap_err().to_string()
+    }
+
+    /// Everything ffprobe knows about a file, one `key=value` per line.
+    fn describe(&self, p: &Path) -> String {
+        let out = Command::new(self.ffmpeg.with_file_name(format!("ffprobe{}", std::env::consts::EXE_SUFFIX)))
+            .args(["-v", "error", "-show_streams", "-show_format", "-of", "default=nw=1"])
+            .arg(p)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
     }
 
     fn frames(&self, p: &Path) -> u64 {
@@ -66,14 +87,22 @@ impl Bench {
 
     /// RGB of one pixel of the first frame.
     fn pixel(&self, p: &Path, x: u32, y: u32) -> [u8; 3] {
+        let [r, g, b, _] = self.rgba(p, x, y, 0.0, &[]);
+        [r, g, b]
+    }
+
+    /// RGBA of one pixel `at` seconds in, with extra decoder arguments.
+    fn rgba(&self, p: &Path, x: u32, y: u32, at: f32, decoder: &[&str]) -> [u8; 4] {
         let out = Command::new(&self.ffmpeg)
-            .args(["-v", "error", "-i"])
+            .args(["-v", "error"])
+            .args(decoder)
+            .arg("-i")
             .arg(p)
-            .args(["-vf", &format!("format=rgb24,crop=1:1:{x}:{y}")])
+            .args(["-vf", &format!("select=gte(t\\,{at}),format=rgba,crop=1:1:{x}:{y}")])
             .args(["-frames:v", "1", "-f", "rawvideo", "-"])
             .output()
             .unwrap();
-        out.stdout[..3].try_into().unwrap()
+        out.stdout[..4].try_into().unwrap()
     }
 
     /// Run the Modify tool on one file and return what it wrote.
@@ -131,6 +160,10 @@ fn warnings(events: &[ProgressEvent]) -> Vec<&str> {
         .filter(|e| e.stage == "warning")
         .filter_map(|e| e.message.as_deref())
         .collect()
+}
+
+fn has_line(description: &str, line: &str) -> bool {
+    description.lines().any(|l| l == line)
 }
 
 fn ext(p: &Path) -> &str {
@@ -508,4 +541,333 @@ fn short_clips_still_get_a_preview_frame() {
     let still = b.dir.join("p.jpg");
     extract_preview_frame(&b.ffmpeg, &clip, 2.0, &still).unwrap();
     assert_eq!(b.size(&still), (64, 64));
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn audio_presets_take_the_sound_and_leave_the_picture() {
+    let b = Bench::new("sound");
+    let audio = |codec| Preset {
+        format: Format::Audio,
+        suffix: "_out".into(),
+        audio_codec: codec,
+        ..Preset::default()
+    };
+    let tone = "-f lavfi -i sine=440:d=2";
+    let clip = b.make(
+        "clip.mp4",
+        &format!("-f lavfi -i testsrc2=s=64x64:d=2 {tone} -pix_fmt yuv420p -metadata title=Tune"),
+    );
+    let (mp3, _) = b.encode(EncodeInput::File(clip), &Preset { speed: Some(2.0), ..audio(None) });
+    let d = b.describe(&mp3);
+    assert_eq!(ext(&mp3), "mp3");
+    assert!(has_line(&d, "codec_name=mp3") && has_line(&d, "TAG:title=Tune"), "{d}");
+    assert!(!d.contains("codec_type=video"), "{d}");
+    let length = probe_duration(&b.ffmpeg, &mp3).unwrap();
+    assert!((0.9..1.1).contains(&length), "{length}s at double speed");
+
+    // Ogg files keep their tags somewhere else.
+    let ogg = b.make("song.ogg", &format!("{tone} -c:a libopus -metadata title=Tune"));
+    for (codec, name) in [
+        (AudioCodec::Mp3, "mp3"),
+        (AudioCodec::M4a, "aac"),
+        (AudioCodec::Wav, "pcm_s16le"),
+        (AudioCodec::Flac, "flac"),
+    ] {
+        let (out, _) = b.encode(EncodeInput::File(ogg.clone()), &audio(Some(codec)));
+        let d = b.describe(&out);
+        assert_eq!(ext(&out), codec.ext());
+        assert!(has_line(&d, &format!("codec_name={name}")), "{d}");
+        assert!(d.to_lowercase().contains("tag:title=tune"), "no title in .{}: {d}", codec.ext());
+    }
+
+    let art = "-f lavfi -i color=red:s=64x64 -frames:v 1 -c:v png -disposition:v attached_pic";
+    let song = b.make("song.flac", &format!("{tone} {art} -sample_fmt s32"));
+    let (m4a, _) = b.encode(EncodeInput::File(song.clone()), &audio(Some(AudioCodec::M4a)));
+    assert!(has_line(&b.describe(&m4a), "DISPOSITION:attached_pic=1"));
+    let (wav, _) = b.encode(EncodeInput::File(song.clone()), &audio(Some(AudioCodec::Wav)));
+    assert!(has_line(&b.describe(&wav), "codec_name=pcm_s24le"));
+
+    // Cover art doesn't make a song a video.
+    let gif = Preset { format: Format::Gif, ..mp4() };
+    let png = Preset { format: Format::Image, ..mp4() };
+    for preset in [mp4(), gif, png] {
+        assert_eq!(
+            b.refusal(&song, &preset),
+            "song.flac only has sound, no picture. Use an audio preset for it."
+        );
+    }
+    let silent = b.make("silent.mp4", "-f lavfi -i testsrc2=s=64x64:d=1 -pix_fmt yuv420p");
+    assert_eq!(
+        b.refusal(&silent, &audio(None)),
+        "silent.mp4 has no sound, so there is no audio to save."
+    );
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn every_video_codec_is_labelled_right_and_stays_under_the_size_limit() {
+    let b = Bench::new("codecs");
+    // Pure noise: the worst case for every rate control.
+    let noisy = b.make(
+        "noisy.mkv",
+        "-f lavfi -i testsrc2=s=480x270:r=30:d=4,noise=alls=60:allf=t \
+         -f lavfi -i sine=440:d=4,aformat=channel_layouts=5.1(side) \
+         -c:v libx264 -preset ultrafast -crf 12 -pix_fmt yuv420p -c:a ac3",
+    );
+    let webm = Preset { format: Format::Webm, ..mp4() };
+    let coded = |codec, gpu| Preset { video_codec: Some(codec), use_cuda: Some(gpu), ..mp4() };
+    for (preset, name, tag) in [
+        (mp4(), "h264", "avc1"),
+        (coded(VideoCodec::Hevc, false), "hevc", "hvc1"),
+        (coded(VideoCodec::Av1, false), "av1", "av01"),
+        // With or without an NVIDIA card, these have to work.
+        (coded(VideoCodec::Hevc, true), "hevc", "hvc1"),
+        (coded(VideoCodec::Av1, true), "av1", "av01"),
+        (webm, "vp9", "[0][0][0][0]"),
+    ] {
+        let preset = Preset { crf: None, target_max_mb: Some(1), ..preset };
+        let (out, events) = b.encode(EncodeInput::File(noisy.clone()), &preset);
+        let d = b.describe(&out);
+        assert!(has_line(&d, &format!("codec_name={name}")), "{d}");
+        assert!(has_line(&d, &format!("codec_tag_string={tag}")), "{d}");
+        assert!(has_line(&d, "pix_fmt=yuv420p"), "{d}");
+        assert!(d.contains("codec_type=audio"), "{name} lost its sound");
+        assert_eq!(b.frames(&out), 120);
+        let size = std::fs::metadata(&out).unwrap().len();
+        assert!((600_000..=1024 * 1024).contains(&size), "{name} came out at {size} bytes: {events:?}");
+        assert!(warnings(&events).is_empty(), "{events:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn webm_keeps_transparency_in_both_directions() {
+    let b = Bench::new("alpha");
+    let master = b.make(
+        "master.mov",
+        "-f lavfi -i color=red:s=64x64:r=24:d=1,format=rgba,geq=r=255:g=0:b=0:a=255*gte(X\\,32) \
+         -c:v prores_ks -profile:v 4 -pix_fmt yuva444p10le",
+    );
+    let webm = Preset { format: Format::Webm, target_max_mb: Some(1), ..mp4() };
+    let vp9 = ["-c:v", "libvpx-vp9"];
+    for preset in [webm.clone(), Preset { grayscale: Some(true), suffix: "_gray".into(), ..webm.clone() }] {
+        let (out, _) = b.encode(EncodeInput::File(master.clone()), &preset);
+        assert!(has_line(&b.describe(&out), "TAG:alpha_mode=1"));
+        assert!(b.rgba(&out, 8, 32, 0.0, &vp9)[3] < 10);
+        assert!(b.rgba(&out, 56, 32, 0.0, &vp9)[3] > 245);
+    }
+
+    // And back out again, which needs a decoder ffmpeg doesn't pick itself.
+    let webm = b.dir.join("master_out.webm");
+    let prores = Preset {
+        format: Format::ProRes,
+        prores_profile: Some(ProResProfile::P4444),
+        ..mp4()
+    };
+    let (out, _) = b.encode(EncodeInput::File(webm), &prores);
+    assert!(probe_video(&b.ffmpeg, &out).pix_fmt.unwrap().starts_with("yuva444p"));
+    assert!(b.rgba(&out, 8, 32, 0.0, &[])[3] < 10);
+
+    // An opaque clip doesn't pay for an alpha channel it hasn't got.
+    let opaque = b.make("opaque.mp4", "-f lavfi -i testsrc2=s=64x64:d=1 -pix_fmt yuv420p");
+    let (out, _) = b.encode(EncodeInput::File(opaque), &Preset { format: Format::Webm, ..mp4() });
+    assert!(!b.describe(&out).contains("alpha_mode"));
+}
+
+/// A 64×64 HDR10 clip: 18% grey on the left, plain white (203 nits) on the
+/// right.
+const HDR10: &str = "-f lavfi -i \
+    color=black:s=64x64:r=30:d=1,format=gbrpf32le,geq=r=if(lt(X\\,32)\\,0.18\\,1):g=if(lt(X\\,32)\\,0.18\\,1):b=if(lt(X\\,32)\\,0.18\\,1) \
+    -vf zscale=pin=bt2020:tin=linear:min=gbr:p=bt2020:t=smpte2084:m=bt2020nc:r=tv:npl=203,format=yuv420p10le";
+
+const HDR10_X265: &str = "-c:v libx265 -x265-params \
+    log-level=error:hdr10=1:max-cll=1000,400:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)";
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn hdr_comes_out_as_ordinary_video() {
+    let b = Bench::new("hdr");
+    let hdr = b.make("a_hdr.mov", &format!("{HDR10} {HDR10_X265}"));
+    // Mid-grey stays where an SDR camera would put it, and white stays
+    // white. Untouched, these pixels read 103 and 146.
+    let check = |out: &Path, left: u32| {
+        let [grey, ..] = b.pixel(out, left + 8, 32);
+        let [white, ..] = b.pixel(out, left + 56, 32);
+        assert!((118..=130).contains(&grey), "grey is {grey} in {}", out.display());
+        assert!((205..=228).contains(&white), "white is {white} in {}", out.display());
+    };
+    let labelled_sdr = |out: &Path| {
+        let d = b.describe(out);
+        for tag in ["color_transfer", "color_primaries", "color_space"] {
+            assert!(has_line(&d, &format!("{tag}=bt709")), "{}: {d}", out.display());
+        }
+        assert!(!d.contains("Mastering display"), "still says HDR: {d}");
+    };
+
+    let hevc = Preset { video_codec: Some(VideoCodec::Hevc), suffix: "_hevc".into(), ..mp4() };
+    let av1 = Preset { video_codec: Some(VideoCodec::Av1), suffix: "_av1".into(), ..mp4() };
+    let webm = Preset { format: Format::Webm, ..mp4() };
+    for preset in [mp4(), hevc, av1, webm] {
+        let (out, events) = b.encode(EncodeInput::File(hdr.clone()), &preset);
+        assert!(warnings(&events).is_empty(), "{events:?}");
+        check(&out, 0);
+        labelled_sdr(&out);
+    }
+    let gif = Preset { format: Format::Gif, dither: Some(Dither::None), ..mp4() };
+    check(&b.encode(EncodeInput::File(hdr.clone()), &gif).0, 0);
+    let still = b.make("still.avif", &format!("{HDR10} -frames:v 1 -c:v libaom-av1 -still-picture 1 -crf 10"));
+    let png = Preset { format: Format::Image, ..mp4() };
+    check(&b.encode(EncodeInput::File(still), &png).0, 0);
+
+    // ProRes is a master: it keeps the HDR, through the preset and Modify.
+    let prores = Preset { format: Format::ProRes, ..mp4() };
+    let (master, _) = b.encode(EncodeInput::File(hdr.clone()), &prores);
+    let s = Settings::default();
+    let trim = ModifySpec { trim_start: 5, trim_end: 5, ..Default::default() };
+    for kept in [&master, &b.modify(&master, trim.clone())] {
+        assert!(has_line(&b.describe(kept), "color_transfer=smpte2084"), "{}", kept.display());
+    }
+    let hole = ModifySpec { cut: Some((10, 19)), ..trim.clone() };
+    for out in [b.modify(&hdr, trim), b.modify(&hdr, hole)] {
+        check(&out, 0);
+        labelled_sdr(&out);
+    }
+    check(&save_frame(&b.ffmpeg, &hdr, 12, ImageCodec::Png).unwrap(), 0);
+    let preview = b.dir.join("preview.mp4");
+    make_preview_clip(&b.ffmpeg, &hdr, &preview, |_| {}).unwrap();
+    check(&preview, 0);
+
+    // Sharing a picture with an ordinary clip, whichever goes first and
+    // whether or not that clip says what it is. Neither may shift.
+    let green = "-f lavfi -i color=0x20B040:s=64x64:r=30:d=1";
+    let plain = b.make("b_plain.mp4", &format!("{green} -pix_fmt yuv420p"));
+    let tagged = b.make(
+        "0_tagged.mp4",
+        &format!(
+            "{green} -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,\
+             setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        ),
+    );
+    let is_green = |out: &Path, x: u32, y: u32, at: f32| {
+        let got = b.rgba(out, x, y, at, &[]);
+        let off = [0x20, 0xB0, 0x40].iter().zip(got).map(|(a, b)| i32::abs_diff(*a, b.into())).max();
+        assert!(off.unwrap() <= 6, "green became {got:?} in {}", out.display());
+    };
+    for (sdr, hdr_first) in [(&plain, true), (&plain, false), (&tagged, true), (&tagged, false)] {
+        let files = if hdr_first { [hdr.clone(), sdr.clone()] } else { [sdr.clone(), hdr.clone()] };
+        let hdr_at = if hdr_first { 0 } else { 64 };
+
+        let merged = b.dir.join(format!("merged{hdr_first}{}.mp4", ext(sdr)));
+        encode_merge_filter(
+            &b.ffmpeg, &files, &merged, 64, 64, 30, 15, "veryfast", "128k", "error", None, |_| {},
+        )
+        .unwrap();
+        labelled_sdr(&merged);
+        is_green(&merged, 32, 32, if hdr_first { 1.5 } else { 0.0 });
+
+        let compared = encode_compare_files(&b.ffmpeg, &files, &s, |_| {}).unwrap();
+        // Compare never goes below 120 px high.
+        let [grey, ..] = b.pixel(&compared, hdr_at * 120 / 64 + 12, 60);
+        assert!((118..=130).contains(&grey), "{grey} in {}", compared.display());
+        labelled_sdr(&compared);
+        is_green(&compared, (64 - hdr_at) * 120 / 64 + 60, 60, 0.0);
+    }
+    // Three clips in two columns leave a hole that gets filled with black.
+    let files = [hdr, plain, tagged];
+    let grid = encode_compare_grid_files(&b.ffmpeg, &files, 2, GridLayout::Grid, &s, |_| {}).unwrap();
+    // In name order: the tagged clip, the HDR one, then the plain one.
+    let [white, ..] = b.pixel(&grid, 32 + 26, 16);
+    assert!((205..=228).contains(&white), "{white}");
+    is_green(&grid, 16, 16, 0.0);
+    is_green(&grid, 16, 48, 0.0);
+    labelled_sdr(&grid);
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_720p_preset_fits_any_shape_without_bars() {
+    let b = Bench::new("720p");
+    let shipped = crate::defaults::default_presets().into_iter().find(|p| p.id == "mp4_720p").unwrap();
+    let boxed = Preset { pad: None, ..shipped.clone() };
+    for (source, fitted) in [
+        ((1920, 1080), (1280, 720)),
+        ((1080, 1920), (720, 1280)),
+        ((1920, 1920), (720, 720)),
+        ((1440, 1080), (960, 720)),
+        // Already inside: not enlarged.
+        ((640, 360), (640, 360)),
+        ((720, 1280), (720, 1280)),
+    ] {
+        let clip = b.make(
+            &format!("{}x{}.mp4", source.0, source.1),
+            &format!("-f lavfi -i color=red:s={}x{}:r=10:d=0.3 -pix_fmt yuv420p", source.0, source.1),
+        );
+        let (out, _) = b.encode(EncodeInput::File(clip.clone()), &shipped);
+        assert_eq!(b.size(&out), fitted, "from {source:?}");
+        let (out, _) = b.encode(EncodeInput::File(clip), &boxed);
+        assert_eq!(b.size(&out), (1280, 720), "from {source:?}, with bars");
+    }
+
+    // A phone's portrait clip is stored lying down with a note to turn it.
+    let upright = b.dir.join("phone.mp4");
+    let ok = Command::new(&b.ffmpeg)
+        .args(["-v", "error", "-display_rotation", "90", "-i"])
+        .arg(b.dir.join("1920x1080.mp4"))
+        .args(["-c", "copy"])
+        .arg(&upright)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let (out, _) = b.encode(EncodeInput::File(upright), &shipped);
+    assert_eq!(b.size(&out), (720, 1280));
+
+    // Shrinking a GIF to fit a size limit keeps its shape, bars or not.
+    let noisy = b.make(
+        "noisy.mp4",
+        "-f lavfi -i testsrc2=s=360x640:r=20:d=2,noise=alls=80:allf=t -preset ultrafast -crf 12 -pix_fmt yuv420p",
+    );
+    for (pad, long, short) in [(Some(false), 16.0, 9.0), (None, 4.0, 3.0)] {
+        let gif = Preset {
+            format: Format::Gif,
+            width: Some(640),
+            height: Some(480),
+            pad,
+            target_max_mb: Some(2),
+            ..mp4()
+        };
+        let (out, _) = b.encode(EncodeInput::File(noisy.clone()), &gif);
+        let (w, h) = b.size(&out);
+        assert!(w.max(h) < 480, "never shrank: {w}x{h}");
+        let shape = f64::from(w.max(h)) / f64::from(w.min(h));
+        assert!((shape - long / short).abs() < 0.03, "{w}x{h}");
+    }
+}
+
+/// Unix only, because the ffmpeg that lacks the filter is a shell script in
+/// front of the real one.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs ffmpeg"]
+fn hdr_still_converts_without_zscale_and_says_so() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let mut b = Bench::new("nozscale");
+    let hdr = b.make("hdr.mov", &format!("{HDR10} {HDR10_X265}"));
+    let bin = b.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    symlink(b.ffmpeg.with_file_name("ffprobe"), bin.join("ffprobe")).unwrap();
+    let real = b.ffmpeg.display();
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in\n*' -filters '*) '{real}' \"$@\" | grep -v zscale ;;\n*) exec '{real}' \"$@\" ;;\nesac\n"
+    );
+    let fake = bin.join("ffmpeg");
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    b.ffmpeg = fake;
+    let (out, events) = b.encode(EncodeInput::File(hdr), &mp4());
+    assert_eq!(b.frames(&out), 30);
+    assert!(warnings(&events)[0].contains("colours may look washed out"), "{events:?}");
 }

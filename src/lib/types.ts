@@ -1,4 +1,4 @@
-export type Format = "gif" | "mp4" | "image" | "prores";
+export type Format = "gif" | "mp4" | "webm" | "image" | "prores" | "audio";
 export type Crop = "16:9" | "9:16" | "1:1" | "4:3";
 export type Dither = "bayer" | "floydsteinberg" | "sierra2" | "sierra24a" | "none";
 
@@ -20,6 +20,14 @@ export type ImageCodec = "png" | "jpeg" | "webp" | "avif";
  *  actually has one. */
 export type ProResProfile = "proxy" | "lt" | "422" | "hq" | "4444" | "4444xq";
 
+/** Video codec for `format=mp4`. WebM is always VP9. Each has its own CRF
+ *  scale: 0-51 for H.264 and HEVC, 0-63 for AV1 and VP9. */
+export type VideoCodec = "h264" | "hevc" | "av1";
+
+/** Encoder for `format=audio`. The first two are lossy and use
+ *  `audio_bitrate`. */
+export type AudioCodec = "mp3" | "m4a" | "wav" | "flac";
+
 export interface Preset {
   id: string;
   name: string;
@@ -30,16 +38,26 @@ export interface Preset {
   height?: number | null;
   fps?: number | null;
   crop?: Crop | null;
+  /** Only matters with both width and height set. Null / true fits the
+   *  picture in that box and fills the rest with black bars; false treats
+   *  the box as a limit: no bars, no enlarging, and turned on its side for
+   *  portrait sources. */
+  pad?: boolean | null;
   palette_colors?: number | null;
   dither?: Dither | null;
   bayer_scale?: number | null;
   /** GIF-format only. Null is treated as "forever" by the encoder. */
   loop_mode?: GifLoopMode | null;
+  /** MP4-format only. Null is treated as "h264". */
+  video_codec?: VideoCodec | null;
+  /** In the codec's own scale. Null is the codec's default. */
   crf?: number | null;
   preset_speed?: string | null;
   video_bitrate?: string | null;
   audio_bitrate?: string | null;
   use_cuda?: boolean | null;
+  /** Audio-format only. Null is treated as "mp3". */
+  audio_codec?: AudioCodec | null;
   target_max_mb?: number | null;
   /** Image-format only. PNG / JPEG / WebP / AVIF. */
   image_codec?: ImageCodec | null;

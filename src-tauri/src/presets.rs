@@ -23,6 +23,48 @@ pub enum Format {
     /// `yuv420p`, which discards the alpha channel of an RGBA render.
     /// The 4444 profiles keep it.
     ProRes,
+    /// VP9 + Opus in a WebM container. The web's answer to ProRes 4444:
+    /// a small file that keeps the alpha channel when the source has one.
+    Webm,
+    /// Sound only, from an audio file or from a video's soundtrack. The
+    /// encoder and extension come from `Preset.audio_codec`; of the video
+    /// fields only `speed` applies.
+    Audio,
+}
+
+/// Video codec for `Format::Mp4`. Each has its own CRF scale, so the UI
+/// re-ranges the quality field to match.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    H264,
+    /// H.265. About a third smaller than H.264 for the same picture.
+    Hevc,
+    /// Smaller again, but slow to encode and only recent players open it.
+    Av1,
+}
+
+/// Encoder for `Format::Audio`. `audio_bitrate` applies to the lossy two.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioCodec {
+    Mp3,
+    /// AAC.
+    M4a,
+    Wav,
+    Flac,
+}
+
+impl AudioCodec {
+    /// Filename extension for the encoded output.
+    pub fn ext(&self) -> &'static str {
+        match self {
+            AudioCodec::Mp3 => "mp3",
+            AudioCodec::M4a => "m4a",
+            AudioCodec::Wav => "wav",
+            AudioCodec::Flac => "flac",
+        }
+    }
 }
 
 /// ProRes quality tier. The wire values are the familiar Apple names;
@@ -233,6 +275,13 @@ pub struct Preset {
     pub fps: Option<u32>,
     #[serde(default)]
     pub crop: Option<Crop>,
+    /// What to do when `width` AND `height` are set but the source has a
+    /// different shape. `None` / `true` fits it in the box and fills the
+    /// rest with black bars. `false` treats the box as a limit instead: no
+    /// bars, no enlarging, and the box turns on its side for portrait
+    /// sources. Means nothing with only one size set.
+    #[serde(default)]
+    pub pad: Option<bool>,
 
     // gif-specific
     #[serde(default)]
@@ -247,7 +296,13 @@ pub struct Preset {
     #[serde(default)]
     pub loop_mode: Option<GifLoopMode>,
 
-    // mp4-specific
+    // mp4 / webm
+    /// MP4 only. `None` means H.264, which is what every preset written
+    /// before this field existed encodes to.
+    #[serde(default)]
+    pub video_codec: Option<VideoCodec>,
+    /// Quality in the codec's own scale (H.264 / HEVC 0-51, AV1 and VP9
+    /// 0-63, lower is better). `None` is the codec's usual default.
     #[serde(default)]
     pub crf: Option<u32>,
     #[serde(default)]
@@ -258,6 +313,10 @@ pub struct Preset {
     pub audio_bitrate: Option<String>, // e.g. "96k"
     #[serde(default)]
     pub use_cuda: Option<bool>,
+
+    /// Audio-format only. `None` is treated as MP3.
+    #[serde(default)]
+    pub audio_codec: Option<AudioCodec>,
 
     // target maximum output size in MB (auto-adjusts quality/width)
     #[serde(default)]
@@ -439,15 +498,18 @@ impl Default for Preset {
             height: None,
             fps: None,
             crop: None,
+            pad: None,
             palette_colors: None,
             dither: None,
             bayer_scale: None,
             loop_mode: None,
+            video_codec: None,
             crf: None,
             preset_speed: None,
             video_bitrate: None,
             audio_bitrate: None,
             use_cuda: None,
+            audio_codec: None,
             target_max_mb: None,
             image_codec: None,
             image_quality: None,
@@ -603,22 +665,6 @@ pub struct Settings {
     /// flat single-entry layout is what most users expect.
     #[serde(default)]
     pub modern_menu_split_layout: Option<bool>,
-    /// Color-management toggle. Off by default — keeps the existing
-    /// "trust ffmpeg's defaults" behaviour, which is fine for sRGB
-    /// sources going to sRGB-rendering targets (the 99% case). When
-    /// on:
-    ///   * MP4 outputs probe the input's color tags (BT.709 / BT.601
-    ///     / etc.) and pass them through via `-colorspace` etc., so
-    ///     downstream players don't have to guess.
-    ///   * HDR inputs (PQ / HLG) are auto tone-mapped to BT.709 SDR
-    ///     via the `zscale` filter. Requires libzimg in the ffmpeg
-    ///     build — the bundled gyan.dev "essentials" build includes
-    ///     it; user-supplied minimal builds may not.
-    ///   * Image outputs preserve embedded ICC profiles (overrides
-    ///     `strip_metadata` for image presets — you can't keep ICC
-    ///     while wiping metadata).
-    #[serde(default)]
-    pub color_management: Option<bool>,
     /// macOS only. Tracks whether the user has seen the one-time
     /// onboarding hint that explains how to enable the Offspring
     /// entry under System Settings → Keyboard → Services. macOS
