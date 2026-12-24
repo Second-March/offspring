@@ -15,17 +15,16 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # Build-variant feature flags.
 #
 #   (default) standard Offspring. Ships the in-app FFmpeg downloader,
-#             minisign-verified GitHub update checker, shell-extension
-#             cert import (certutil -> CurrentUser\TrustedPeople), and
+#             minisign-verified GitHub update checker, and
 #             Add-AppxPackage registration for the Win11 modern menu.
 #
 #   studio    Offspring Studio. A cert-free, no-outbound-network build
 #             for users / admins who want the strictest possible
 #             behaviour profile. The HTTP modules (bootstrap.rs +
-#             updates.rs) and the cert/MSIX integration paths
+#             updates.rs) and the MSIX integration paths
 #             (modern_menu.rs) are compiled out entirely - the binary
 #             literally cannot talk to github.com, and
-#             literally cannot import a certificate. Classic right-
+#             literally cannot register a package. Classic right-
 #             click menu still works (HKCU registry only). User
 #             obtains FFmpeg manually and points Settings at it.
 #

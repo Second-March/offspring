@@ -1,94 +1,83 @@
-# MSIX sparse package — modern right-click menu
+# The Windows 11 right-click menu packages
 
-This directory builds the sparse MSIX that registers Offspring with the
-Windows 11 top-level right-click menu (the one that appears _without_
-clicking "Show more options").
+The top-level Windows 11 menu (the one that opens _without_ "Show more
+options") only takes entries from apps with a package identity. Offspring is a
+classic app from an Inno Setup installer, so it gets that identity from three
+small "sparse" MSIX packages. Each holds a manifest and three icons, nothing
+else: `offspring.exe` and the shell-extension DLL stay in the install folder.
 
-## When this runs
-
-Never on a user's machine. The `.msix` is produced at release time,
-signed with our self-signed dev cert, and bundled into the Inno Setup
-installer. The Settings toggle "Integrate with the Windows 11 modern
-right-click menu" is what decides whether the user registers the
-package on their own machine (see `integration::modern_menu` in the
-main Rust code, Phase 5).
-
-## Build locally
-
-```powershell
-# 1. Build the shell-ext DLL into offspring.exe's release dir (the
-#    installer's CARGO_TARGET_DIR handling covers both paths).
-cd shell-ext
-cargo build --release
-
-# 2. Pack + sign the sparse MSIX. Generates a dev cert on first run
-#    and caches it at installer/msix/.cert/offspring-shellext.pfx.
-cd ..
-pwsh installer\msix\build-msix.ps1
-```
-
-Outputs:
-
-```
-installer\msix\dist\OffspringShellExt.msix   # signed sparse package
-installer\msix\dist\OffspringShellExt.cer    # trust anchor, shipped to user
-```
-
-## Release builds must reuse ONE certificate
-
-The `.cer` this script emits is a trust anchor that lands in every
-user's `Cert:\CurrentUser\TrustedPeople` store. That arrangement only
-works if every published release is signed by the *same* certificate —
-otherwise each version installs another anchor, and an in-place package
-update arrives signed by a certificate that didn't sign the copy already
-registered on the machine.
-
-The script generates a throwaway self-signed cert when it finds no
-`.pfx`, which is right for local iteration and wrong for a release.
-CI therefore provisions the real one from repository secrets:
-
-| Secret | Contents |
+| File | Menu entry |
 | --- | --- |
-| `MSIX_PFX_B64` | `[Convert]::ToBase64String([IO.File]::ReadAllBytes('installer\msix\.cert\offspring-shellext.pfx'))` |
-| `MSIX_PFX_PASSWORD_B64` | base64 of the PFX export password |
+| `OffspringShellExt.msix` | Offspring |
+| `OffspringShellExt.Presets.msix` | Offspring Presets (split layout) |
+| `OffspringShellExt.Tools.msix` | Offspring Tools (split layout) |
 
-`release.yml` writes those to `$RUNNER_TEMP`, points
-`OFFSPRING_PFX_PATH` / `OFFSPRING_PFX_PASSWORD` at them, and **fails the
-build on a `v*` tag if they're missing**. Branch builds still fall back
-to a generated cert.
+The installer puts all three in the install folder. Switching the menu on in
+Settings registers the ones the layout needs, for that user, without admin
+rights (`src-tauri/src/integration/modern_menu.rs`).
 
-Signatures are RFC3161-timestamped, which is what keeps
-already-published installers verifiable after the signing cert lapses.
-It does not extend the trust anchor itself: the shipped `.cer` still has
-an expiry, and a release built after that date can't be registered by
-anyone. Check `NotAfter` before it gets close.
+## Signed once, not per release
 
-## What the user sees
+`signed/` holds the packages exactly as they ship. They are signed with the
+SSL.com certificate, timestamped, and stay valid after it expires. Because
+nothing in them depends on the Offspring version, a release doesn't sign or
+rebuild them: `build-msix.ps1` checks that they still match
+`AppxManifest.xml` and the icons, and that the signature is good.
 
-When the user flips the modern-menu Settings toggle on, the app:
+Sign again only when that check says they have changed:
 
-1. Imports `OffspringShellExt.cer` into `Cert:\CurrentUser\TrustedPeople`.
-2. Calls `Add-AppxPackage -ExternalLocation "<install dir>" <msix>`.
+1. Raise `Version` in `AppxManifest.xml`. Windows refuses two different
+   packages with the same version.
+2. Switch the certificate's **malware blocker** off on its SSL.com order page,
+   under Signing credentials. With it on, SSL.com only signs what it has scanned,
+   and it [can't scan MSIX files](https://www.ssl.com/guide/how-to-use-pre-signing-malware-scan-with-ssl-com-esigner/)
+   yet ("hash needs to be scanned first").
+3. Run the **Sign menu packages** workflow (`sign-menu.yml`) on the branch. It
+   spends three signatures of the shared eSigner plan.
+4. Switch the malware blocker back on. The certificate is shared with the other
+   Second March apps, and it protects them too.
+5. Put the files from its `menu-packages` artifact in `signed/` and commit them.
 
-Step 1 is the one that prompts for trust on first install — it's the
-only UAC-like hit they get. Flipping the toggle off cleans up both.
+**A renewed certificate doesn't call for this by itself.** But if its subject
+differs (company name, city, country), then the next time you do sign,
+`Publisher` in the manifest and `PUBLISHER` in `modern_menu.rs` have to follow,
+and that is a new package identity: read the next section first.
 
-## The CLSID contract
+## Publisher is part of the identity
 
-The CLSID `{4A8F1E2B-6C9D-4E1F-8A2B-3C4D5E6F7A8B}` appears in three places:
+Windows identifies a package by `Name` + `Publisher`, and `Publisher` must be
+the certificate's exact subject. Change it and Windows sees another package,
+which does _not_ replace the old one. With both registered, the Offspring entry
+opens onto two more Offspring entries. So
+`modern_menu::sync` removes every Offspring package that isn't from the current
+`PUBLISHER` before it registers anything.
 
-- `shell-ext/src/lib.rs::ROOT_CLSID`
-- `installer/msix/AppxManifest.xml` (`<com:Class Id>` and `<desktop5:Verb Clsid>`)
+That already happened once: up to 0.5.5 the publisher was `CN=Second March`, a
+certificate we made ourselves.
 
-Change any, change all, and `Remove-AppxPackage` the old identity before
-installing the new one or Explorer will wedge on the stale registration.
+## Why not a certificate of our own
+
+Windows only registers a package signed with a private certificate if that
+certificate is in `LocalMachine\TrustedPeople`, which takes admin rights. From
+0.4.4 to 0.5.5 we put it in `CurrentUser\TrustedPeople`, and the menu could not
+be switched on on any clean PC: `0x800B0109`, with or without developer mode, on
+Windows 11 24H2 and 25H2 and on Server 2022 and 2025. (Microsoft's page on
+packages with external location says `CurrentUser` is enough. It isn't.) It
+looked fine on our own PCs because older, per-machine installs had left the
+certificate in `LocalMachine`.
+
+**So test on a clean Windows**, never on a development PC. `check.yml` registers
+the three packages on a fresh runner for every pull request
+(`test-register.ps1`).
+
+## The CLSIDs
+
+They appear in `build-msix.ps1` (`$variants`) and in `shell-ext/src/lib.rs`
+(`ROOT_CLSID`, `PRESETS_ROOT_CLSID`, `TOOLS_ROOT_CLSID`). Change one, change
+both.
 
 ## Why sparse and not a full MSIX
 
-Offspring is distributed as a classic Win32 app via Inno Setup — moving
-to a full MSIX would mean users can't pick their install path, can't use
-portable-style configs, and the update story would go through the Store
-model instead of GitHub Releases. Sparse gives us the shell-ext
-surface without any of that lock-in: the MSIX is literally just this
-manifest + a few logos, and all the real bits live in Program Files
-alongside `offspring.exe`.
+Moving to a full MSIX would mean users can't pick their install path, can't use
+portable-style configs, and the update story would go through the Store model
+instead of GitHub Releases. Sparse gives us the menu without any of that.

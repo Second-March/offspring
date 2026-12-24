@@ -1,0 +1,109 @@
+# Sign the three packages behind the Windows 11 right-click menu.
+#
+# NOT PART OF A RELEASE. The packages hold only a manifest and icons, so they are
+# signed once, committed to installer/msix/signed/ and shipped unchanged. Run this
+# by hand when build-msix.ps1 says they no longer match, then commit the files from
+# the run's artifact. Each run spends THREE signatures of the eSigner plan that all
+# Second March apps share.
+#
+# WHY NOT scripts/sign-windows.mjs: SSL.com's CodeSignTool doesn't take .msix. Their
+# Cloud Key Adapter does: it puts the certificate in this machine's store, and
+# Microsoft's own signtool signs with it.
+#
+# SWITCH THE CERTIFICATE'S MALWARE BLOCKER OFF FIRST, AND ON AGAIN AFTERWARDS (its
+# SSL.com order page, Signing credentials). SSL.com can't scan .msix and refuses to
+# sign what it hasn't scanned: "hash needs to be scanned first".
+#
+# THE LOGS OF THIS REPO ARE PUBLIC, so the adapter's output is dropped rather than
+# printed, and its log folder is not uploaded (SSL.com's sample does both).
+
+name: Sign menu packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pack
+        shell: pwsh
+        run: ./installer/msix/build-msix.ps1 -Pack packages
+
+      - name: Install SSL.com's Cloud Key Adapter
+        shell: pwsh
+        env:
+          URL: https://github.com/SSLcom/eSignerCKA/releases/download/v1.1.2/SSL.COM.eSigner.CKA_1.1.2_build_202600624.exe
+          SHA256: 3f088403139505ddfb0ed3b56b72893f92c865f98b382753a1e1c695a5cece35
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP "cka-setup.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "cka"
+          Invoke-WebRequest $env:URL -OutFile $setup
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash
+          if ($hash -ne $env:SHA256) { throw "The adapter's installer has changed: $hash" }
+          Start-Process $setup -Wait -ArgumentList "/CURRENTUSER", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DIR=$dir"
+          if (-not (Test-Path "$dir\eSignerCKATool.exe")) { throw "The adapter didn't install" }
+          "CKA=$dir" >> $env:GITHUB_ENV
+
+      - name: Sign, one at a time
+        shell: pwsh
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: |
+          foreach ($name in "ES_USERNAME", "ES_PASSWORD", "ES_TOTP_SECRET") {
+            if (-not [Environment]::GetEnvironmentVariable($name)) { throw "$name is not set" }
+          }
+          $tool = "$env:CKA\eSignerCKATool.exe"
+          & $tool config -mode product -user $env:ES_USERNAME -pass $env:ES_PASSWORD -totp $env:ES_TOTP_SECRET -key "$env:CKA\master.key" -r *> $null
+          if ($LASTEXITCODE -ne 0) { throw "eSignerCKATool config failed ($LASTEXITCODE)" }
+          & $tool unload *> $null
+          & $tool load *> $null
+          if ($LASTEXITCODE -ne 0) { throw "eSignerCKATool load failed ($LASTEXITCODE)" }
+
+          $publisher = ([xml](Get-Content installer/msix/AppxManifest.xml -Raw)).Package.Identity.Publisher
+          $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object Subject -eq $publisher | Select-Object -First 1
+          if (-not $cert) {
+            $have = (Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert).Subject -join "; "
+            throw "No certificate for '$publisher'. Loaded: '$have'"
+          }
+          # x86, as in SSL.com's own sample: the x64 one doesn't find the
+          # adapter's key ("No certificates were found").
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x86\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+
+          # Prove each one before paying for the next: signed, timestamped, and
+          # accepted by this machine, which has never seen us before.
+          foreach ($msix in Get-ChildItem packages -Filter *.msix) {
+            & $signtool.FullName sign /debug /fd SHA256 /td SHA256 /tr http://ts.ssl.com /sha1 $cert.Thumbprint $msix.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $($msix.Name) ($LASTEXITCODE)" }
+            powershell -NoProfile -File installer/msix/test-register.ps1 -Dir packages -Filter $msix.Name
+            if ($LASTEXITCODE -ne 0) { throw "$($msix.Name) is signed but doesn't register" }
+          }
+
+      - name: Check
+        shell: pwsh
+        run: ./installer/msix/build-msix.ps1 -Signed packages
+
+      - name: Sign out of the adapter
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:CKA) {
+            & "$env:CKA\eSignerCKATool.exe" unload *> $null
+            Remove-Item "$env:CKA\master.key" -ErrorAction SilentlyContinue
+          }
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: menu-packages
+          path: packages/*.msix
+          if-no-files-found: error

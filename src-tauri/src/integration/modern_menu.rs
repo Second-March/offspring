@@ -15,22 +15,19 @@
 //! unregisters whatever's in the OTHER group, so the user only sees
 //! the entries they asked for.
 //!
-//! Cert trust: `Add-AppxPackage` validates MSIX signatures against
-//! `CurrentUser\TrustedPeople` (or `LocalMachine\TrustedPeople` for
-//! per-machine packages). The Inno installer imports the cert into the
-//! per-user store during its `[Run]` phase, scoped to the invoking
-//! user — no admin required.
-//!
-//! The `trust_cert_user_scope` function below is the in-app
-//! equivalent: it lets users who opted out at install time, or who
-//! are a second user on a shared PC, install the cert + register the
-//! MSIX from inside the app without re-running the installer.
+//! Trust: the packages are signed with our SSL.com certificate, which
+//! Windows accepts by itself. Nothing is imported and nobody needs admin
+//! rights. Up to 0.5.5 they were signed with a certificate we made
+//! ourselves and imported into `CurrentUser\TrustedPeople` — a store the
+//! deployment service never reads, so the menu could only be switched on
+//! where an older, per-machine install had left that certificate in
+//! `LocalMachine`. `forget_old_certificates` clears those imports out.
 
-// The MSIX registration + cert-import code paths are gated out of the
+// The MSIX registration code paths are gated out of the
 // `studio` build entirely. Studio gets thin no-op stubs (see the
 // bottom of this file) so callers in `commands.rs` / `integration::mod.rs`
 // don't need to branch on build variant — they always get the same
-// `sync` / `cleanup` / `trust_cert_user_scope` / `restart_explorer`
+// `sync` / `cleanup` / `forget_old_certificates` / `restart_explorer`
 // surface, it just does nothing useful in studio.
 #[cfg(not(feature = "studio"))]
 use std::os::windows::process::CommandExt;
@@ -100,10 +97,15 @@ const PKG_TOOLS: Package = Package {
     msix: "OffspringShellExt.Tools.msix",
 };
 
-/// Every package this module knows about. Iterated by `cleanup` and
-/// used to compute the "should be unregistered" set in `sync`.
+/// Matches every package above, whoever signed it.
 #[cfg(not(feature = "studio"))]
-const ALL_PACKAGES: &[&Package] = &[&PKG_UNIFIED, &PKG_PRESETS, &PKG_TOOLS];
+const ALL_PACKAGES: &str = "SecondMarch.Offspring.*";
+
+/// The publisher in `installer/msix/AppxManifest.xml`. To Windows, the same
+/// name from another publisher is another package: the ones up to 0.5.5
+/// (`CN=Second March`) are not replaced by ours, they have to be removed.
+#[cfg(not(feature = "studio"))]
+const PUBLISHER: &str = "CN=Second March LTD, O=Second March LTD, L=London, C=GB";
 
 #[cfg(not(feature = "studio"))]
 fn install_dir() -> Result<PathBuf> {
@@ -119,7 +121,7 @@ fn install_dir() -> Result<PathBuf> {
 /// cargo-test and background invocations from stalling.
 ///
 /// Deliberately no `-ExecutionPolicy` flag: `-Command` invocations of
-/// built-in cmdlets (Get-AppxPackage, Import-Certificate, etc.) aren't
+/// built-in cmdlets (Get-AppxPackage, Add-AppxPackage, etc.) aren't
 /// gated by ExecutionPolicy in the first place, so adding `Bypass`
 /// only ever bought us a scary string in process-monitor logs.
 /// Sandbox reviewers and security-curious users see that string and
@@ -177,14 +179,13 @@ pub fn sync(_presets: &[Preset], settings: &Settings) -> Result<()> {
         &[&PKG_UNIFIED]
     };
 
-    // 1. Unregister anything we don't want. This handles the toggle-
-    //    flip case (was unified, now split — drop Unified before adding
-    //    Presets+Tools so we don't transiently show three entries).
-    for pkg in ALL_PACKAGES {
-        if !wanted.iter().any(|w| std::ptr::eq(*w, *pkg)) {
-            let _ = unregister(pkg.name);
-        }
-    }
+    // 1. Unregister anything we don't want: the other layout (drop Unified
+    //    before adding Presets+Tools so we don't transiently show three
+    //    entries), and packages from before 0.6 that carry the same names
+    //    and CLSIDs. This has to work before we go on: with both
+    //    registered, "Offspring" opens onto two more "Offspring" entries.
+    let names: Vec<&str> = wanted.iter().map(|p| p.name).collect();
+    unregister_all_but(&names)?;
 
     // 2. Register everything we want.
     //
@@ -228,23 +229,36 @@ pub fn sync(_presets: &[Preset], settings: &Settings) -> Result<()> {
 /// the user disables the modern menu entirely.
 #[cfg(not(feature = "studio"))]
 pub fn cleanup() -> Result<()> {
-    for pkg in ALL_PACKAGES {
-        let _ = unregister(pkg.name);
-    }
+    let _ = unregister_all_but(&[]);
     Ok(())
 }
 
-/// `Remove-AppxPackage` the named identity, silently no-op'ing if it's
-/// not installed. Returns the underlying PowerShell error verbatim if
-/// the cmdlet fails for some other reason (permissions, COM-server in
-/// use, …) so the caller can surface it.
+/// `Remove-AppxPackage` every Offspring menu package except the ones named
+/// in `keep`, and those only stay if they are signed by us today. Nothing
+/// to remove is fine; a removal that fails is an error, but only after the
+/// others have had their turn.
 #[cfg(not(feature = "studio"))]
-fn unregister(name: &str) -> Result<()> {
-    ps(&format!(
-        "Get-AppxPackage -Name '{}' -ErrorAction SilentlyContinue | \
-         Remove-AppxPackage -ErrorAction SilentlyContinue",
-        ps_escape_single(name)
-    ))
+fn unregister_all_but(keep: &[&str]) -> Result<()> {
+    ps(&unregister_script(keep)).map_err(|e| {
+        let raw = e.to_string();
+        match explain_appx_failure(&raw) {
+            Some(hint) => anyhow!("{hint}\n\nWindows reported:\n{raw}"),
+            None => anyhow!("Couldn't remove the previous right-click menu package.\n\nWindows reported:\n{raw}"),
+        }
+    })
+}
+
+#[cfg(not(feature = "studio"))]
+fn unregister_script(keep: &[&str]) -> String {
+    let keep: Vec<String> = keep.iter().map(|n| format!("'{}'", ps_escape_single(n))).collect();
+    format!(
+        "$ErrorActionPreference = 'Stop'; $failed = @(); \
+         Get-AppxPackage -Name '{ALL_PACKAGES}' | \
+         Where-Object {{ @({}) -notcontains $_.Name -or $_.Publisher -ne '{PUBLISHER}' }} | \
+         ForEach-Object {{ try {{ Remove-AppxPackage $_.PackageFullName }} catch {{ $failed += $_.Exception.Message }} }}; \
+         if ($failed) {{ throw ($failed -join ' ') }}",
+        keep.join(",")
+    )
 }
 
 #[cfg(not(feature = "studio"))]
@@ -301,20 +315,30 @@ fn explain_appx_failure(raw: &str) -> Option<&'static str> {
              the classic right-click menu under \"Show more options\".",
         );
     }
-    // Untrusted / invalid signature. The cert import runs immediately
-    // before this and reported success, so reaching here means the
-    // store write didn't stick (roaming profile, cert cleanup tool) or
-    // the cert has passed its validity window.
-    if raw.contains("0x800B0109")
-        || raw.contains("0x800B0100")
-        || raw.contains("0x800B0101")
-        || raw.contains("0x80073CF0")
-    {
+    // The chain behind our signature couldn't be completed. The package is
+    // signed by a public authority, but a clean Windows doesn't have that
+    // root yet and fetches it from Microsoft during this very call.
+    if raw.contains("0x800B0109") || raw.contains("0x800B010A") {
         return Some(
-            "Windows doesn't trust the signature on the right-click menu package. \
-             Reinstalling Offspring re-imports the certificate and usually fixes \
-             this; if it persists, the certificate may have expired and you need a \
-             newer Offspring build.",
+            "Windows couldn't check who signed the right-click menu package. The first \
+             time, it has to download a certificate from Microsoft for that, so make \
+             sure this PC is online and try again. On a PC managed by an employer that \
+             download can be blocked.",
+        );
+    }
+    // Outside the certificate's validity. The signature is timestamped, so
+    // it outlives the certificate; a wrong clock is what is left.
+    if raw.contains("0x800B0101") {
+        return Some(
+            "Windows says the signature on the right-click menu package isn't valid on \
+             today's date. Check the date and time on this PC, then try again.",
+        );
+    }
+    // No signature, a broken one, or a file that can't be opened at all.
+    if raw.contains("0x800B0100") || raw.contains("0x80096010") || raw.contains("0x80073CF0") {
+        return Some(
+            "The right-click menu package in Offspring's folder is damaged. \
+             Reinstalling Offspring replaces it.",
         );
     }
     // Files in use — Explorer has the shell-extension DLL loaded.
@@ -350,76 +374,18 @@ fn explain_appx_failure(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// Import the shipped shell-extension signing cert into
-/// `Cert:\CurrentUser\TrustedPeople` so `Add-AppxPackage` accepts our
-/// MSIX manifests. Scoped to the invoking user — no machine-wide
-/// change, no admin rights, no UAC prompt.
+/// Remove the certificate that 0.4.4 to 0.5.5 imported into
+/// `Cert:\CurrentUser\TrustedPeople`. It never did its job (see the top of
+/// this file) and nothing needs it any more. Their uninstaller looked for it
+/// by a friendly name that an imported .cer doesn't have, so it never went.
 ///
-/// Idempotent: re-importing the same cert silently succeeds (the
-/// thumbprint match makes it a no-op). The cert file is expected
-/// alongside the exe (`{app}\OffspringShellExt.cer`); if missing —
-/// which it will be in dev builds that skipped the MSIX pipeline —
-/// returns an Err explaining that.
-///
-/// This is the in-app counterpart to the installer's certutil call
-/// run entry. Surfaced via the Settings "Set up Windows 11 modern
-/// menu" button so users who unchecked the modern-menu component at
-/// install, or who are a second user on a shared PC, can opt in
-/// later without re-running the installer.
+/// Older per-machine installs also left it in `LocalMachine`. Those show up
+/// in the same listing but take admin rights to delete, so they stay.
 #[cfg(not(feature = "studio"))]
-pub fn trust_cert_user_scope() -> Result<()> {
-    let dir = install_dir()?;
-    let cer = dir.join("OffspringShellExt.cer");
-    if !cer.exists() {
-        return Err(anyhow!(
-            "shell-extension certificate not found at {} — \
-             this build was packaged without the modern-menu assets",
-            cer.display()
-        ));
-    }
-    // Use certutil.exe (Microsoft-signed System32 tool) instead of
-    // spawning PowerShell + Import-Certificate. Same end-state —
-    // cert lands in Cert:\CurrentUser\TrustedPeople — without
-    // any of the PowerShell-related sandbox flags (script_tool,
-    // ExecutionPolicy string, etc.). Resolve the absolute path
-    // under %SystemRoot%\System32 first as a path-hijack defense.
-    let certutil = certutil_exe();
-    let output = Command::new(&certutil)
-        .args([
-            "-user",
-            "-addstore",
-            "TrustedPeople",
-            &cer.display().to_string(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .context("launching certutil.exe")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(anyhow!(
-            "certutil exited {}: {} {}",
-            output.status,
-            stderr.trim(),
-            stdout.trim()
-        ));
-    }
-    Ok(())
-}
-
-/// Resolve `%SystemRoot%\System32\certutil.exe`. Mirrors the same
-/// path-hijack defense as `powershell_exe`: a malicious `certutil.exe`
-/// planted in a writable PATH entry shouldn't be picked up over the
-/// real one.
-#[cfg(not(feature = "studio"))]
-fn certutil_exe() -> PathBuf {
-    if let Some(sysroot) = std::env::var_os("SystemRoot") {
-        let p = PathBuf::from(sysroot).join("System32").join("certutil.exe");
-        if p.exists() {
-            return p;
-        }
-    }
-    PathBuf::from("certutil.exe")
+pub fn forget_old_certificates() -> Result<()> {
+    ps("Get-ChildItem Cert:\\CurrentUser\\TrustedPeople | \
+        Where-Object { $_.Subject -eq 'CN=Second March' -and $_.Issuer -eq 'CN=Second March' } | \
+        Remove-Item -ErrorAction SilentlyContinue; exit 0")
 }
 
 #[cfg(all(test, not(feature = "studio")))]
@@ -439,6 +405,36 @@ mod tests {
             .contains("File Explorer"));
     }
 
+    /// Reinstalling only helps when the file itself is bad.
+    #[test]
+    fn suggests_reinstalling_only_for_a_damaged_package() {
+        for code in ["0x800B0109", "0x800B010A", "0x800B0101"] {
+            let hint = explain_appx_failure(code).unwrap();
+            assert!(!hint.to_lowercase().contains("reinstall"), "{code}: {hint}");
+        }
+        assert!(explain_appx_failure("0x80073CF0").unwrap().contains("Reinstalling"));
+    }
+
+    /// `PUBLISHER` decides which packages survive a sync. If it drifted from
+    /// the manifest, every sync would remove the menu it had just registered.
+    #[test]
+    fn the_app_and_the_manifest_agree_on_the_publisher() {
+        let manifest = include_str!("../../../installer/msix/AppxManifest.xml");
+        assert!(manifest.contains(&format!("Publisher=\"{PUBLISHER}\"")));
+    }
+
+    #[test]
+    fn keeps_only_the_wanted_packages_and_only_from_us() {
+        let script = unregister_script(&[PKG_PRESETS.name, PKG_TOOLS.name]);
+        assert!(script.contains(
+            "@('SecondMarch.Offspring.PresetsShellExt','SecondMarch.Offspring.ToolsShellExt') -notcontains $_.Name"
+        ));
+        assert!(script.contains(&format!("$_.Publisher -ne '{PUBLISHER}'")));
+        for pkg in [&PKG_UNIFIED, &PKG_PRESETS, &PKG_TOOLS] {
+            assert!(pkg.name.starts_with(ALL_PACKAGES.trim_end_matches('*')));
+        }
+    }
+
     #[test]
     fn leaves_unknown_failures_to_the_raw_text() {
         assert!(explain_appx_failure("").is_none());
@@ -456,17 +452,11 @@ pub fn restart_explorer() -> Result<()> {
         if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }")
 }
 
-// ----- studio build: cert + MSIX paths replaced with no-op stubs ---
+// ----- studio build: MSIX paths replaced with no-op stubs ---
 //
-// All four public functions keep their original signatures so callers
-// don't have to know which build they're compiled into. `sync` and
-// `cleanup` no-op because studio has no MSIX packages to register or
-// remove. `restart_explorer` no-ops for the same reason (it only
-// matters when the modern-menu handler list has changed).
-// `trust_cert_user_scope` returns an error because the in-app
-// "Reinstall modern menu" button has no business firing in a studio
-// build — the frontend hides that button via `get_build_variant`, but
-// this stub catches the case anyway.
+// Same signatures, so callers don't have to know which build they're in.
+// Studio has no packages to register, nothing to clean up and no Explorer
+// cache to refresh. `commands::setup_modern_menu` refuses before it gets here.
 #[cfg(feature = "studio")]
 pub fn sync(_presets: &[Preset], _settings: &Settings) -> Result<()> {
     Ok(())
@@ -478,10 +468,8 @@ pub fn cleanup() -> Result<()> {
 }
 
 #[cfg(feature = "studio")]
-pub fn trust_cert_user_scope() -> Result<()> {
-    Err(anyhow::anyhow!(
-        "Offspring Studio does not register the Windows 11 modern menu and never imports certificates."
-    ))
+pub fn forget_old_certificates() -> Result<()> {
+    Ok(())
 }
 
 #[cfg(feature = "studio")]

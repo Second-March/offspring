@@ -114,6 +114,15 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --all-targets
 
+      # A runner is a clean Windows, which a development PC is not: up to
+      # 0.5.5 the menu could not be switched on on any PC but ours.
+      - name: Windows 11 menu packages match their manifest
+        shell: pwsh
+        run: ./installer/msix/build-msix.ps1
+      - name: Windows 11 menu packages register on a clean Windows
+        shell: powershell
+        run: ./installer/msix/test-register.ps1 -Dir installer/msix/signed
+
       # Runs GetState against real shell item arrays; compiles everything
       # `cargo check` used to.
       - name: cargo test (shell-ext)

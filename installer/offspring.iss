@@ -5,7 +5,7 @@
 ;
 ; Expected layout before compiling this script (relative to this file):
 ;   app/src-tauri/target/release/offspring.exe
-;   app/installer/msix/dist/OffspringShellExt*.msix + .cer (if modern menu)
+;   app/installer/msix/signed/OffspringShellExt*.msix
 ;
 ; Compile with the Inno Setup compiler (iscc.exe or the Inno Setup IDE).
 
@@ -49,7 +49,7 @@ VersionInfoDescription=Offspring Installer
 VersionInfoProductName={#AppName}
 ; Per-user install. Lands under %LocalAppData%\Programs\Offspring,
 ; same scope VS Code / Discord / Slack use. No UAC prompt at install,
-; no LocalMachine cert injection, no admin rights required. The
+; no certificate import, no admin rights required. The
 ; trade-off: each Windows user on a shared PC has to install their
 ; own copy.
 DefaultDirName={userpf}\{#AppName}
@@ -67,8 +67,7 @@ SolidCompression=no
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
 ; Run unelevated so the user picks where it lands and so the modern-menu
-; cert + MSIX get installed into the invoking user's per-user store
-; (Cert:\CurrentUser\TrustedPeople + Add-AppxPackage user scope). Older
+; packages are registered for the invoking user. Older
 ; per-machine installs are detected in InitializeSetup and migrated to
 ; per-user before proceeding â€” see the migration handler in [Code].
 PrivilegesRequired=lowest
@@ -83,6 +82,10 @@ DisableDirPage=auto
 ; install finishes - irrelevant for us since our [Run] section has
 ; its own /LAUNCHAFTER hook, but it's the standard pairing.
 CloseApplications=yes
+; Only for our own exe. The menu DLL is in use whenever the Windows 11 menu was
+; just open, by a helper process of Explorer that nobody should be asked to
+; close: MoveMenuDllAside deals with that one.
+CloseApplicationsFilter=*.exe
 RestartApplications=no
 
 [Languages]
@@ -117,14 +120,12 @@ Source: "{#BinDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; The file is gitignored - tools/build-release.ps1 ensures it's
 ; present locally before iscc runs.
 Source: "MicrosoftEdgeWebView2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
-; Shell-ext DLL + three signed sparse MSIX packages + public cert.
+; Shell-ext DLL + three signed sparse MSIX packages.
 ; ALWAYS copied to disk regardless of the modernmenu component
 ; checkbox — the in-app "Set up Windows 11 modern menu..." button
 ; in Settings needs them to be present on disk so a user who
 ; unchecked the component at install time can opt in later
-; without re-running the installer. Only the auto-trust + register
-; [Run] step in this script is component-gated; the files
-; themselves are universal. Cumulative on-disk cost is ~150 KB.
+; without re-running the installer. ~150 KB on disk.
 ;
 ; Three MSIX packages share one DLL on disk:
 ;   * OffspringShellExt.msix         - "Offspring" (unified mode)
@@ -135,10 +136,9 @@ Source: "MicrosoftEdgeWebView2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterin
 ; {Unified} or {Presets, Tools} based on the user's split-layout
 ; toggle.
 Source: "{#BinDir}\offspring_shell_ext.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "msix\dist\OffspringShellExt.msix"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "msix\dist\OffspringShellExt.Presets.msix"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "msix\dist\OffspringShellExt.Tools.msix"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "msix\dist\OffspringShellExt.cer"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "msix\signed\OffspringShellExt.msix"; DestDir: "{app}"; Flags: ignoreversion
+Source: "msix\signed\OffspringShellExt.Presets.msix"; DestDir: "{app}"; Flags: ignoreversion
+Source: "msix\signed\OffspringShellExt.Tools.msix"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
@@ -169,22 +169,9 @@ Filename: "{tmp}\MicrosoftEdgeWebView2Setup.exe"; \
 ; the "no automatic outbound" promise in SECURITY.md and removes one
 ; PowerShell-script-drop signature from sandbox scanners.
 
-; Trust the shell-extension signing cert in the invoking user's
-; CurrentUser\TrustedPeople store so the modern-menu toggle's
-; Add-AppxPackage call doesn't fail with 0x800B0109 (untrusted root).
-; Per-user scope means no admin required, no machine-wide change.
-;
-; certutil.exe is a Microsoft-signed system tool that ships with
-; Windows in System32 - using it instead of PowerShell's
-; Import-Certificate avoids dropping a .ps1 to disk, the
-; `-ExecutionPolicy Bypass` string, and the "scripting utility was
-; executed" sandbox flag. Same functional result, much smaller
-; surface for AV heuristics to grab onto.
-Filename: "certutil.exe"; \
-    Parameters: "-user -addstore TrustedPeople ""{app}\OffspringShellExt.cer"""; \
-    StatusMsg: "Trusting shell-extension certificate..."; \
-    Flags: runhidden waituntilterminated
-; Seed default presets + populate SendTo shortcuts
+; Seed default presets + register the right-click menus. Also removes what
+; 0.5.x left behind: its menu packages (another publisher, so another package
+; to Windows) and the certificate it imported.
 Filename: "{app}\{#AppExeName}"; \
     Parameters: "first-run"; \
     Flags: runhidden waituntilterminated
@@ -203,31 +190,11 @@ Filename: "{app}\{#AppExeName}"; \
     Check: ShouldLaunchAfter
 
 [UninstallRun]
-; Remove SendTo shortcuts before files are deleted
+; Remove the menus, SendTo shortcuts and any certificate from 0.5.x before
+; the files are deleted
 Filename: "{app}\{#AppExeName}"; \
     Parameters: "cleanup"; \
     RunOnceId: "OffspringSendToCleanup"; \
-    Flags: runhidden waituntilterminated
-; Remove the shell-extension signing cert from CurrentUser\TrustedPeople.
-; Best-effort: silently continues if the cert isn't present (user opted
-; out of the modern-menu component, or already uninstalled).
-;
-; Match by FriendlyName ('Offspring Shell Ext Dev Cert') *and*
-; CN=Second March, so we only remove certificates we provisioned â€”
-; never an unrelated cert that happens to share the CN. The FriendlyName
-; is set at provisioning time in build-msix.ps1.
-;
-; NOTE ON BRACES: Inno expands `{{` to a literal `{`, but has no
-; corresponding rule for `}` -- a closing brace is already literal, so
-; `}}` is emitted verbatim as TWO braces. The scriptblock below used to
-; close with `}}`, which handed PowerShell an unbalanced extra brace. It
-; failed to parse, and with -ErrorAction SilentlyContinue and no
-; exit-code check that failure was invisible: the self-signed
-; code-signing certificate we add to the user's TrustedPeople store was
-; never actually removed at uninstall.
-Filename: "powershell.exe"; \
-    Parameters: "-NoProfile -NonInteractive -Command ""Get-ChildItem Cert:\CurrentUser\TrustedPeople -ErrorAction SilentlyContinue | Where-Object {{ $_.Subject -eq 'CN=Second March' -and $_.FriendlyName -eq 'Offspring Shell Ext Dev Cert' } | Remove-Item -ErrorAction SilentlyContinue"""; \
-    RunOnceId: "OffspringCertCleanup"; \
     Flags: runhidden waituntilterminated
 
 [InstallDelete]
@@ -238,10 +205,13 @@ Filename: "powershell.exe"; \
 ; forever otherwise. Listed explicitly so we don't accidentally
 ; delete anything we still ship.
 Type: filesandordirs; Name: "{app}\scripts"
+Type: files; Name: "{app}\OffspringShellExt.cer"
+Type: files; Name: "{app}\offspring_shell_ext.old*"
 
 [UninstallDelete]
 ; Leave %APPDATA%\Offspring and %LOCALAPPDATA%\Offspring alone by default.
 ; Users can delete manually if they want to wipe presets / FFmpeg.
+Type: files; Name: "{app}\offspring_shell_ext.old*"
 
 [Code]
 // Win32 APIs imported from user32.dll. We use these to force the wizard
@@ -484,6 +454,37 @@ begin
   end;
 
   // Migration succeeded. Continue with per-user install.
+end;
+
+// Explorer runs our menu DLL in a helper process that lives on for a while
+// after the Windows 11 menu was open. Windows won't overwrite a DLL that is
+// loaded, so an update right after using the menu gave up with exit code 5
+// and left the old version. A loaded DLL can be renamed, though: move it out
+// of the way and the new one lands under the real name. [InstallDelete] runs
+// next and removes the old one, now or, if it is still loaded, next time.
+procedure MoveMenuDllAside;
+var
+  Dll, Aside: String;
+  I: Integer;
+begin
+  Dll := ExpandConstant('{app}\offspring_shell_ext.dll');
+  if not FileExists(Dll) then Exit;
+  for I := 1 to 50 do
+  begin
+    Aside := ExpandConstant('{app}\offspring_shell_ext.old') + IntToStr(I);
+    if not FileExists(Aside) then
+    begin
+      if not RenameFile(Dll, Aside) then
+        Log('Offspring: could not move the menu DLL aside');
+      Exit;
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    MoveMenuDllAside;
 end;
 
 // Inno fires InitializeWizard right after WizardForm is constructed but

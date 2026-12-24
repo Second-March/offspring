@@ -91,15 +91,14 @@ Each release ships two installers built from the same source tree:
 | Install path | `%LocalAppData%\Programs\Offspring` | `%LocalAppData%\Programs\Offspring Studio` |
 | Data folder | `%AppData%\Offspring` | `%AppData%\Offspring Studio` |
 | Classic right-click menu | Yes | Yes |
-| Win11 modern (top-level) right-click menu | Yes (default on) | **No** |
-| Self-signed cert in `CurrentUser\TrustedPeople` | Yes | **No, never** |
+| Win11 modern (top-level) right-click menu | Yes (default off) | **No** |
 | Shipped shell-extension DLL + MSIX packages | Yes | **No** |
 | Compile-time-included FFmpeg downloader | Yes (runs only when the user clicks Download) | **No (code compiled out)** |
 | Compile-time-included in-app updater | Yes (minisign-verified) | **No (code compiled out)** |
 
-Studio's "No" rows are not feature toggles. The Rust code is gated behind a Cargo feature flag (`studio`); building with `--features studio` *literally removes* the HTTP modules (`bootstrap.rs`, `updates.rs`) and the cert/MSIX integration paths (`modern_menu.rs`) from the compiled binary. The studio binary contains no code path that calls `github.com` or `certutil.exe`. The two variants can coexist on the same Windows account — separate AppIds, separate install dirs, separate data folders, separate registry namespaces.
+Studio's "No" rows are not feature toggles. The Rust code is gated behind a Cargo feature flag (`studio`); building with `--features studio` *literally removes* the HTTP modules (`bootstrap.rs`, `updates.rs`) and the MSIX integration paths (`modern_menu.rs`) from the compiled binary. The studio binary contains no code path that calls `github.com` or registers a package. The two variants can coexist on the same Windows account — separate AppIds, separate install dirs, separate data folders, separate registry namespaces.
 
-**Use Studio when:** you're in an enterprise environment that disallows arbitrary MSIX package registrations or third-party certificate trusts; you want auditable proof (read the source under `#[cfg(feature = "studio")]`) that the binary cannot reach the network for its own purposes; you'd rather check for updates manually on GitHub than have the app do it.
+**Use Studio when:** you're in an enterprise environment that disallows arbitrary MSIX package registrations; you want auditable proof (read the source under `#[cfg(feature = "studio")]`) that the binary cannot reach the network for its own purposes; you'd rather check for updates manually on GitHub than have the app do it.
 
 **Use Standard when:** you want the Win11 top-level right-click menu, one-click FFmpeg setup, and minisign-verified in-app updates.
 
@@ -112,7 +111,7 @@ Both variants render their UI through Microsoft Edge WebView2, which ships pre-i
 - **Standard** bundles Microsoft's [Evergreen Bootstrapper](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (a ~1.7 MB Microsoft-signed binary) in the installer. The bootstrapper is only launched when `IsWebView2Installed` returns false (checked via the documented `HKLM\…\EdgeUpdate\Clients\{F3017226…}` / `HKCU\…` registry keys). On installs where WebView2 is already present — which is most of them — the bootstrapper never runs. When it does run, it's a Microsoft-signed binary contacting Microsoft's own update endpoints.
 - **Studio** detects the missing runtime in `InitializeSetup` and shows an info dialog pointing the user at Microsoft's WebView2 download page, then aborts the install. No network call is ever made by the Studio installer itself. The user installs WebView2 from Microsoft directly (one-time, ~15 seconds) and re-runs the Studio installer. This is the deliberate cost of Studio's "no automatic outbound network" promise being literally true.
 
-## Install scope and certificate trust
+## Install scope and certificates
 
 Offspring installs **per-user** under `%LocalAppData%\Programs\Offspring`,
 the same scope used by VS Code, Discord, and Slack. The installer runs
@@ -121,28 +120,20 @@ writes to `Program Files`, `HKLM`, or the `LocalMachine` certificate
 stores.
 
 The Windows 11 modern right-click menu is delivered as an MSIX sparse
-package. `Add-AppxPackage` requires the package's signing certificate
-to be present in `TrustedPeople`, so the installer imports our
-self-signed cert into the invoking user's `Cert:\CurrentUser\TrustedPeople`
-store. This grants signature trust **for that user only**, **for MSIX
-manifests / signed documents only** — it is *not* added to
-`Root`, `CA`, or any TLS path. It cannot be used by another machine to
-authenticate to yours, and it cannot vouch for HTTPS servers, code
-authenticode, or driver loading.
+package, signed with the certificate SSL.com issued to **Second March LTD**.
+Windows trusts it the way it trusts any signed program: Offspring adds no
+certificate to your PC. The menu is off until you switch it on under
+**Settings → Right-click menu**, which needs no admin rights.
 
-The modern-menu component (cert + MSIX) is an opt-in checkbox during
-install, defaulting to ON. Unchecking it leaves the classic
-right-click menu in place, with no cert installed. Users who skipped
-it can opt in later from **Settings → Right-click menu → Set up
-Windows 11 modern menu…** with no admin prompt.
+Releases 0.4.4 to 0.5.5 used a self-signed certificate and imported it into your
+`Cert:\CurrentUser\TrustedPeople` store. Updating or uninstalling removes it.
+Releases before 0.4.4 installed per-machine and put it in
+`LocalMachine\TrustedPeople`; removing it from there takes admin rights, so
+Offspring leaves it. To do it yourself, delete the "Second March" entries under
+Trusted People in `certlm.msc`.
 
-Uninstalling removes the cert by FriendlyName + Subject match, so an
-unrelated cert sharing the same CN cannot be removed by accident.
-
-Releases prior to 0.4.4 installed per-machine and imported the cert
-into `LocalMachine\TrustedPeople`. The 0.4.4 installer detects that
-state and offers to uninstall the old version (one UAC prompt) before
-proceeding with the per-user install.
+The installer detects such a per-machine install and offers to uninstall it (one
+UAC prompt) before proceeding with the per-user install.
 
 ## What we already do
 
