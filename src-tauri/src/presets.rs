@@ -324,12 +324,6 @@ pub struct Preset {
     /// regular progress events. Modify-dialog only.
     #[serde(skip)]
     pub modify_reverse: Option<bool>,
-    /// Replace the source file with the encoded output instead of
-    /// writing alongside it. Implemented as encode-to-temp then
-    /// atomic rename so a partial failure never corrupts the source.
-    /// Modify-dialog only.
-    #[serde(skip)]
-    pub modify_overwrite: Option<bool>,
     /// Drop the audio track from the output (`-an` in the MP4 branch,
     /// no-op for GIF/image which already have no audio). Modify-
     /// dialog only — surfaced as a "Remove audio" checkbox in the UI
@@ -402,6 +396,56 @@ pub struct Preset {
     // order in SendTo / UI
     #[serde(default)]
     pub order: u32,
+}
+
+/// Every knob off, so the built-in and per-tool presets only have to spell
+/// out what they set.
+impl Default for Preset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            format: Format::Mp4,
+            suffix: String::new(),
+            width: None,
+            height: None,
+            fps: None,
+            crop: None,
+            palette_colors: None,
+            dither: None,
+            bayer_scale: None,
+            loop_mode: None,
+            crf: None,
+            preset_speed: None,
+            video_bitrate: None,
+            audio_bitrate: None,
+            use_cuda: None,
+            target_max_mb: None,
+            image_codec: None,
+            image_quality: None,
+            strip_metadata: None,
+            prores_profile: None,
+            grayscale: None,
+            timecode: None,
+            guides: None,
+            overlay: None,
+            crop_rect: None,
+            modify_flip_h: None,
+            modify_flip_v: None,
+            modify_reverse: None,
+            modify_remove_audio: None,
+            modify_rotate: None,
+            modify_trim_start_sec: None,
+            modify_trim_end_sec: None,
+            modify_speed: None,
+            speed: None,
+            modify_interp: None,
+            watermark: None,
+            icon: None,
+            order: 0,
+        }
+    }
 }
 
 /// Watermark composition spec carried by `Preset.watermark`. Populated
