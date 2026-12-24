@@ -30,7 +30,7 @@
       // Cosmetic only — dialog still works if any of these capabilities
       // is denied in a future config.
     }
-    files = await api.getPendingFiles();
+    files = (await api.getPendingJob()).files;
     if (files.length >= 3) {
       cols = Math.max(2, Math.ceil(Math.sqrt(files.length)));
     }
@@ -44,14 +44,6 @@
     if (!valid) return;
     encoding = true;
     const c = Math.max(1, Math.min(files.length, Math.floor(cols)));
-    try {
-      await api.prepareCompareGridEncode(files);
-    } catch (err) {
-      encoding = false;
-      alert(`Couldn't start compare grid:\n${err}`);
-      return;
-    }
-
     // Reshape THIS window into the progress window — same pattern
     // every dialog uses (opening a second webview in the same Tauri
     // instance is unreliable on Windows WebView2; blank-second-window

@@ -259,7 +259,7 @@
       // Cosmetic only.
     }
 
-    files = await api.getPendingFiles();
+    files = (await api.getPendingJob()).files;
     if (files.length === 0) {
       previewMode = "error";
       previewError = "No files supplied to the Crop dialog.";
@@ -285,25 +285,26 @@
     const lower = firstFile.toLowerCase();
     isImage = imageExtensions.some((ext) => lower.endsWith("." + ext));
     previewSrc = convertFileSrc(firstFile);
-    previewMode = isImage ? "image" : "video";
+    // A GIF is a video to the encoder but not to <video>, which can't
+    // play one. <img> animates it natively.
+    previewMode = isImage || lower.endsWith(".gif") ? "image" : "video";
   });
 
   onDestroy(() => {
-    // No global teardown required — temp preview frames are reaped
-    // by OS on the next reboot's temp cleanup.
+    // No teardown required — the app sweeps old preview frames out of
+    // its temp folder at launch.
   });
 
   // ---- Video <error> fallback -----------------------------------
   // WebView2 can't decode some codecs (ProRes, DNxHD, exotic MKVs).
   // When `<video>` reports an error, fall back to a single ffmpeg-
-  // extracted JPEG at 33% of the source's runtime — far enough in
-  // that we skip the typical first-frame-is-black intro.
+  // extracted JPEG.
   async function handleVideoError() {
     try {
       // We don't know the duration here (the <video> errored before
-      // metadata loaded), so guess 33% of a default 60 s. ffmpeg
-      // accepts a seek time past the end and just returns the last
-      // frame — fine for preview purposes.
+      // metadata loaded), so aim a little way in, past the usual black
+      // first frames. The backend falls back to the first frame when
+      // the clip is shorter than that.
       const path = await api.extractPreviewFrame(firstFile, 2.0);
       previewSrc = convertFileSrc(path);
       previewMode = "frame";
@@ -516,13 +517,6 @@
   async function startModify() {
     if (!valid) return;
     encoding = true;
-    try {
-      await api.prepareModifyEncode(files);
-    } catch (err) {
-      encoding = false;
-      alert(`Couldn't start modify:\n${err}`);
-      return;
-    }
     const w = getCurrentWindow();
     try {
       await w.setResizable(false);

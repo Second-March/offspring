@@ -35,6 +35,7 @@ export const TOOLS: ToolMeta[] = [
     media: { src: "/examples/sequence_low.mp4", kind: "video", alt: "Sequence example" },
     paragraphs: [
       "When you right-click a numbered image (e.g. <code>render_0001.png</code>), Offspring auto-detects the image sequence and processes the whole thing: right-click any frame, pick a preset, and the output covers the full sequence. If the preset specifies an FPS it wins; otherwise the default FPS below is used.",
+      "Applies to GIF, MP4 and ProRes presets. Image presets convert the files you selected, one by one. If a few frames are missing from a render, the previous frame is held in their place and you're told which ones.",
     ],
     notes: [
       "Frames must share the same filename stem, extension, and digit width. <code>render_0001.png</code> / <code>render_0002.png</code> match; <code>render_v01.png</code> / <code>render_v02.png</code> don't (too few digits by default).",
@@ -46,7 +47,7 @@ export const TOOLS: ToolMeta[] = [
     blurb: "Concatenate multiple videos into one",
     media: { src: "/examples/merge_low.mp4", kind: "video", alt: "Merge example" },
     paragraphs: [
-      "Merge / concatenate multiple videos or GIFs into a single file. Offspring detects the output format and settings (dimensions, framerate) from the first selected file, then re-encodes the rest to match. Files are merged in filename order and appended after each other.",
+      "Merge / concatenate multiple videos or GIFs into a single file. Offspring detects the output format and settings (dimensions, framerate) from the first selected file, then re-encodes the rest to match. Files are merged in filename order (<code>shot2</code> before <code>shot10</code>) and appended after each other. Clips without sound stay silent for their part.",
     ],
     notes: [
       "Appears as a single <strong>Merge</strong> entry in the right-click menu (and as <code>Offspring Merge</code> in Send to) when two or more files are selected.",

@@ -237,7 +237,7 @@
          ProRes has no bitrate dial at all — size falls out of the
          profile and the resolution — so the field would be a lie. -->
     <div class="full">
-      <label title="Leave blank for quality-based encoding. When set, MP4 bitrate is computed from clip duration; GIF width is iteratively scaled down until output fits.">
+      <label title="A ceiling, not a goal: clips that already fit keep their normal quality and size. When a clip would go over, MP4 bitrate is held down to fit and GIF width is scaled down until it does.">
         Target max size (MB) — auto-adjusts quality / width
       </label>
       <input

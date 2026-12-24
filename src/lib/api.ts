@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { Preset, Settings, FfmpegStatus, ProgressEvent, UpdateInfo, TrimLast } from "./types";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import type { Preset, Settings, FfmpegStatus, PendingJob, ProgressEvent, UpdateInfo } from "./types";
 
 export const listPresets = () => invoke<Preset[]>("list_presets");
 /** Full save: writes presets.json AND rewrites shell integration
@@ -36,9 +37,6 @@ export function onFfmpegDownload(
 
 export const getCustomLast = () => invoke<Preset>("get_custom_last");
 export const saveCustomLast = (preset: Preset) => invoke<void>("save_custom_last", { preset });
-
-export const getTrimLast = () => invoke<TrimLast>("get_trim_last");
-export const saveTrimLast = (trim: TrimLast) => invoke<void>("save_trim_last", { trim });
 
 export const syncIntegrations = () => invoke<void>("sync_integrations");
 export const restartExplorer = () => invoke<void>("restart_explorer");
@@ -98,10 +96,10 @@ export const openLogFolder = () => invoke<void>("open_log_folder");
 export const openExternalUrl = (url: string) =>
   invoke<void>("open_external_url", { url });
 
-/** Signal any in-flight ffmpeg encode to abort. The next ~1s poll
- *  tick in `run_with_progress` kills the ffmpeg child + deletes the
- *  partial output file. Safe to call when no encode is running —
- *  next encode entry-point resets the flag on the way in. */
+/** Abort THIS window's encode. The next ~1s poll tick in
+ *  `run_with_progress` kills the ffmpeg child + deletes the partial
+ *  output file; encodes in other windows carry on. Safe to call when no
+ *  encode is running. */
 export const cancelEncode = () => invoke<void>("cancel_encode");
 
 /** macOS-only: probe whether the user has ticked Offspring's entry in
@@ -145,12 +143,6 @@ export const encodeCompare = (files: string[]) =>
  *  layout = "mosaic" scales + crops to fill cells completely. */
 export const encodeCompareGrid = (files: string[], cols: number, layout: "grid" | "mosaic") =>
   invoke<void>("encode_compare_grid", { files, cols, layout });
-
-/** Stash files in app state ahead of the Compare-grid dialog
- *  navigating to /progress/. Mirrors `prepareModifyEncode` /
- *  `prepareTrimEncode`. */
-export const prepareCompareGridEncode = (files: string[]) =>
-  invoke<void>("prepare_compare_grid_encode", { files });
 
 /** Overlay encode: per-file burn-in of corner text + optional border
  *  + optional aspect guides. All config comes from settings.tools.overlay. */
@@ -214,12 +206,6 @@ export const encodeModify = (
     overwrite,
   });
 
-/** Stash files in app state ahead of the Modify dialog navigating
- *  to /progress/. Mirrors `prepareTrimEncode` — no second window
- *  opens. */
-export const prepareModifyEncode = (files: string[]) =>
-  invoke<void>("prepare_modify_encode", { files });
-
 /** Probe (width, height) of a file. Returns null when ffprobe can't
  *  read it. The Crop dialog uses this to set up coordinate mapping. */
 export const probeDimensions = (path: string) =>
@@ -255,51 +241,26 @@ export const encodeTrim = (
     removeTo: removeTo ?? null,
   });
 
-export const getPendingFiles = () => invoke<string[]>("get_pending_files");
-export const getPendingPresetId = () => invoke<string | null>("get_pending_preset_id");
-export const getPendingCustomPreset = () => invoke<Preset | null>("get_pending_custom_preset");
-export const getPendingMerge = () => invoke<boolean>("get_pending_merge");
-export const getPendingGrayscale = () => invoke<boolean>("get_pending_grayscale");
-export const getPendingCompare = () => invoke<boolean>("get_pending_compare");
-export const getPendingOverlay = () => invoke<boolean>("get_pending_overlay");
-export const getPendingTrimDialog = () => invoke<boolean>("get_pending_trim_dialog");
-export const getPendingInvert = () => invoke<boolean>("get_pending_invert");
-export const getPendingMakeSquare = () => invoke<boolean>("get_pending_make_square");
-export const getPendingModifyDialog = () => invoke<boolean>("get_pending_modify_dialog");
+/** The files and action this window was opened for. The backend keeps one
+ *  job per window, and it survives the dialogs navigating themselves to
+ *  /progress/. */
+export const getPendingJob = () => invoke<PendingJob>("get_pending_job");
 
-/** Stash files + custom preset in app state ahead of navigating the current
- * webview to the progress route. Unlike the old `start_custom_encode`, this
- * does NOT open a second window — the caller (Custom dialog) is expected to
- * navigate its own webview to /progress/ after this resolves. */
-export const prepareCustomEncode = (files: string[], preset: Preset) =>
-  invoke<void>("prepare_custom_encode", { files, preset });
+/** Attach the Custom dialog's settings to this window's job, ahead of
+ *  navigating its own webview to /progress/. Does NOT open a second
+ *  window. */
+export const prepareCustomEncode = (preset: Preset) =>
+  invoke<void>("prepare_custom_encode", { preset });
 
-/** Stash files in app state ahead of the Trim dialog navigating in-place
- *  to /progress/. Persists the chosen frame counts (and optional middle
- *  cut) to disk so the dialog reopens with them next time. The progress
- *  page picks up the files via `getPendingFiles()` and calls
- *  `encodeTrim` directly. */
-export const prepareTrimEncode = (
-  files: string[],
-  startFrames: number,
-  endFrames: number,
-  removeFrom?: number | null,
-  removeTo?: number | null,
-) =>
-  invoke<void>("prepare_trim_encode", {
-    files,
-    startFrames,
-    endFrames,
-    removeFrom: removeFrom ?? null,
-    removeTo: removeTo ?? null,
-  });
-
+// Progress is addressed to the window running the job. The plain
+// `listen` would also receive every other window's, so a second encode
+// finishing first used to mark this one as done and close it.
 export function onProgress(fn: (ev: ProgressEvent) => void): Promise<UnlistenFn> {
-  return listen<ProgressEvent>("encode-progress", (e) => fn(e.payload));
+  return getCurrentWebviewWindow().listen<ProgressEvent>("encode-progress", (e) => fn(e.payload));
 }
 
 export function onFinished(fn: (total: number) => void): Promise<UnlistenFn> {
-  return listen<number>("encode-finished", (e) => fn(e.payload));
+  return getCurrentWebviewWindow().listen<number>("encode-finished", (e) => fn(e.payload));
 }
 
 /** Hit the GitHub Releases API and report whether a newer version exists.

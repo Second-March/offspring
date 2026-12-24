@@ -21,7 +21,7 @@
       getCurrentWindow().show().catch(() => {}),
     );
     preset = await api.getCustomLast();
-    files = await api.getPendingFiles();
+    files = (await api.getPendingJob()).files;
   });
 
   async function startEncode() {
@@ -32,9 +32,8 @@
     const snap = $state.snapshot(preset) as Preset;
     try {
       await api.saveCustomLast(snap);
-      // Stash files + preset in app state so the progress route can pick
-      // them up on mount.
-      await api.prepareCustomEncode(files, snap);
+      // The progress route picks this up on mount.
+      await api.prepareCustomEncode(snap);
     } catch (err) {
       encoding = false;
       alert(`Couldn't start encode:\n${err}`);

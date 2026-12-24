@@ -326,7 +326,7 @@
       {/if}
 
       <div class="card-stack card-row">
-        <label class="inline" title="Adds an 'Offspring - <preset>' shortcut per enabled preset under right-click → Send to. Off by default — the right-click menu covers the same use-case and is more discoverable.">
+        <label class="inline" title="Adds a shortcut per enabled preset under right-click → Send to. Off by default — the right-click menu covers the same use-case and is more discoverable.">
           <input
             type="checkbox"
             checked={settings.sendto_enabled ?? false}

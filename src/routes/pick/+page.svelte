@@ -2,7 +2,7 @@
   // macOS Services picker. The flow:
   //   1. User selects files in Finder + right-clicks → Services → Offspring…
   //   2. Rust's NSServices provider opens this window with files queued
-  //      via app.manage_pending_files
+  //      as this window's pending job
   //   3. We fetch the pending files + the enabled presets via Tauri,
   //      render the list, and on click route to either:
   //        - pick_run_preset (instant convert)
@@ -16,7 +16,7 @@
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import * as api from "$lib/api";
-  import type { Preset } from "$lib/types";
+  import type { Preset, ToolsSettings } from "$lib/types";
 
   let files = $state<string[]>([]);
   let presets = $state<Preset[]>([]);
@@ -32,24 +32,45 @@
   // Sourced from api.ts rather than redeclared here so the picker can't
   // offer a tool the `pick_run_tool` command doesn't accept.
   type ToolId = api.PickTool;
-  const TOOLS: { id: ToolId; label: string; hint: string }[] = [
+  //
+  // `needs` hides a tool that could only answer this selection with an
+  // error message.
+  const isImage = (f: string) => /\.(png|jpe?g|webp|avif|bmp|tiff?|exr)$/i.test(f);
+  const several = (f: string[]) => f.length > 1;
+  const onlyImages = (f: string[]) => f.every(isImage);
+  const someVideo = (f: string[]) => !f.every(isImage);
+  const TOOLS: {
+    id: ToolId;
+    label: string;
+    hint: string;
+    needs?: (files: string[]) => boolean;
+  }[] = [
     { id: "grayscale",   label: "Greyscale",    hint: "Convert to black and white" },
     { id: "overlay",     label: "Overlay",      hint: "Burn filename / timecode / custom text into the file" },
-    { id: "merge",       label: "Merge",        hint: "Concatenate selected files into one (2+ videos)" },
-    { id: "compare",     label: "Compare…",     hint: "Side-by-side (2 files) or grid (3+ files)" },
-    { id: "trim",        label: "Trim…",        hint: "Set start / end seconds" },
-    { id: "invert",      label: "Invert",       hint: "Flip RGB to create a negative (images only)" },
-    { id: "make_square", label: "Make Square",  hint: "Pad shorter edge to a square output (images only)" },
+    { id: "merge",       label: "Merge",        hint: "Join the selected videos into one", needs: (f) => several(f) && someVideo(f) },
+    { id: "compare",     label: "Compare…",     hint: "Side-by-side (2 files) or grid (3+ files)", needs: several },
+    { id: "trim",        label: "Trim…",        hint: "Strip frames from the start, end or middle", needs: someVideo },
+    { id: "invert",      label: "Invert",       hint: "Flip RGB to create a negative", needs: onlyImages },
+    { id: "make_square", label: "Make Square",  hint: "Pad the shorter edge to a square", needs: onlyImages },
     { id: "modify",      label: "Modify…",      hint: "Crop, rotate, flip, reverse, remove audio" },
   ];
 
+  // The per-tool switches from the Tools tab. The Windows menus have
+  // always honoured these; this picker listed every tool regardless.
+  let toolSettings = $state<ToolsSettings | undefined>();
+  const tools = $derived(
+    TOOLS.filter((t) => toolSettings?.[t.id]?.enabled !== false && (t.needs?.(files) ?? true)),
+  );
+
   onMount(async () => {
     try {
-      const [pending, allPresets] = await Promise.all([
-        api.getPendingFiles(),
+      const [job, allPresets, settings] = await Promise.all([
+        api.getPendingJob(),
         api.listPresets(),
+        api.getSettings(),
       ]);
-      files = pending;
+      files = job.files;
+      toolSettings = settings.tools;
       presets = allPresets.filter((p) => p.enabled);
       loading = false;
       // Reveal the window after first paint to avoid a blank-frame
@@ -133,7 +154,7 @@
       <section class="col col-tools">
         <h2>Tools</h2>
         <ul>
-          {#each TOOLS as t (t.id)}
+          {#each tools as t (t.id)}
             <li>
               <button
                 class="row tool"

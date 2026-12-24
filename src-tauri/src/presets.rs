@@ -789,29 +789,6 @@ impl Default for MakeSquareFillMode {
     }
 }
 
-/// Last-used Trim dialog values, persisted to `trim_last.json` so the
-/// dialog reopens with the user's previous numbers instead of zeros.
-/// Mirrors the `custom_last.json` pattern.
-///
-/// `remove_from` / `remove_to` are an optional middle-range cut: when
-/// both are `Some` and `to >= from`, the encoder excises that frame
-/// range (inclusive both ends) from each input in addition to whatever
-/// `start_frames`/`end_frames` strip from the ends. They're `Option`
-/// rather than 0-as-disabled because frame 0 is a legitimate range
-/// boundary — we need a way to say "no middle cut" that isn't "the
-/// user picked frame 0 to frame 0".
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct TrimLast {
-    #[serde(default)]
-    pub start_frames: u32,
-    #[serde(default)]
-    pub end_frames: u32,
-    #[serde(default)]
-    pub remove_from: Option<u32>,
-    #[serde(default)]
-    pub remove_to: Option<u32>,
-}
-
 /// Side-by-side A/B compare: stack N selected files horizontally into
 /// one output. Heights are normalized to the first file so hstack
 /// accepts them; framerate is normalized to the first file's too so
@@ -1105,28 +1082,13 @@ pub fn load_custom_last() -> Result<Preset> {
         return Ok(crate::defaults::default_custom());
     }
     let raw = std::fs::read_to_string(&path)?;
-    let p: Preset = serde_json::from_str(&raw)?;
-    Ok(p)
+    // Only a convenience, so a damaged file means starting from the
+    // defaults. As an error it left the Custom dialog on "Loading…".
+    Ok(serde_json::from_str(&raw).unwrap_or_else(|_| crate::defaults::default_custom()))
 }
 
 pub fn save_custom_last(p: &Preset) -> Result<()> {
     let path = paths::custom_last_path()?;
     let json = serde_json::to_string_pretty(p)?;
-    write_json_atomic(&path, &json)
-}
-
-pub fn load_trim_last() -> Result<TrimLast> {
-    let path = paths::trim_last_path()?;
-    if !path.exists() {
-        return Ok(TrimLast::default());
-    }
-    let raw = std::fs::read_to_string(&path)?;
-    let t: TrimLast = serde_json::from_str(&raw).unwrap_or_default();
-    Ok(t)
-}
-
-pub fn save_trim_last(t: &TrimLast) -> Result<()> {
-    let path = paths::trim_last_path()?;
-    let json = serde_json::to_string_pretty(t)?;
     write_json_atomic(&path, &json)
 }

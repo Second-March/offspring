@@ -12,7 +12,7 @@
   let startFrames = $state(0);
   let endFrames = $state(0);
   // Middle-range cut. Optional — the checkbox below toggles whether
-  // these fields are emitted in prepare/encode calls.
+  // these fields are passed on to the encode.
   let removeEnabled = $state(false);
   let removeFrom = $state(0);
   let removeTo = $state(0);
@@ -40,7 +40,7 @@
       // Cosmetic — fall through so the dialog still works if any of
       // these capabilities is denied in a future config.
     }
-    files = await api.getPendingFiles();
+    files = (await api.getPendingJob()).files;
   });
 
   // The Trim button stays disabled when the inputs would be a no-op or
@@ -72,14 +72,6 @@
     const end = Math.max(0, Math.floor(endFrames));
     const rmFrom = middleValid ? Math.max(0, Math.floor(removeFrom)) : null;
     const rmTo = middleValid ? Math.max(0, Math.floor(removeTo)) : null;
-    try {
-      await api.prepareTrimEncode(files, start, end, rmFrom, rmTo);
-    } catch (err) {
-      encoding = false;
-      alert(`Couldn't start trim:\n${err}`);
-      return;
-    }
-
     // Navigate THIS window to /progress/. Same trick the Custom dialog
     // uses — opening a second webview in the same Tauri instance is
     // unreliable on Windows WebView2 (blank second window).

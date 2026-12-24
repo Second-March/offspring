@@ -143,17 +143,6 @@ export interface TrimTool {
   enabled: boolean;
 }
 
-/** Persisted last-used Trim dialog values so the dialog reopens with
- *  the user's previous numbers instead of zeros. `remove_from`/
- *  `remove_to` are the optional middle-range cut — both must be set and
- *  in non-inverted order for the encoder to honour them. */
-export interface TrimLast {
-  start_frames: number;
-  end_frames: number;
-  remove_from?: number | null;
-  remove_to?: number | null;
-}
-
 export interface SequenceTool {
   /** On by default. When enabled, right-clicking a numbered image frame
    *  auto-expands to the full sequence before encoding. */
@@ -266,11 +255,24 @@ export interface FfmpegStatus {
   has_dav1d?: boolean;
 }
 
+/** What a job window was opened to do. */
+export interface PendingJob {
+  files: string[];
+  /** Set when a saved preset was picked from the menu. */
+  preset_id: string | null;
+  /** Set once the Custom dialog has been confirmed. */
+  custom_preset: Preset | null;
+  /** Set for tools that run straight away, without a dialog. */
+  tool: "merge" | "greyscale" | "compare" | "overlay" | "invert" | "make-square" | null;
+}
+
 export interface ProgressEvent {
   file_index: number;
   total_files: number;
   input: string;
-  stage: "palette" | "encode" | "done" | "error";
+  /** "warning" is about an output that was still written, e.g. missing
+   *  sequence frames or a size target that couldn't be met. */
+  stage: "palette" | "encode" | "warning" | "done" | "error";
   percent: number | null;
   message: string | null;
 }

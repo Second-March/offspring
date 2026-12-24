@@ -714,7 +714,12 @@
         "All presets will be replaced with the built-in defaults. Your custom presets and edits will be permanently lost. This can't be undone.",
       confirmLabel: "Reset presets",
       onConfirm: async () => {
-        presets = await api.resetPresetsToDefaults();
+        try {
+          presets = await api.resetPresetsToDefaults();
+        } catch (err) {
+          saveError = String(err);
+          return;
+        }
         // The backend just wrote this state — mark it saved so the
         // auto-save effect doesn't immediately re-save it.
         lastSavedJson = JSON.stringify(presets);
@@ -972,8 +977,10 @@
             <button class="danger" onclick={() => deletePreset(selected!)}><Neaticon name="trash" /> Delete</button>
           </div>
         </div>
-        {#if !isMac}
-          <p class="muted tiny">Shortcut appears in right-click → Send To as <code>Offspring - {selected.name}.lnk</code></p>
+        {#if !selected.enabled}
+          <p class="muted tiny">Not in the right-click menu. Tick it in the list to add it.</p>
+        {:else if !isMac && settings.sendto_enabled}
+          <p class="muted tiny">Also listed under right-click → Send to.</p>
         {/if}
 
         <div class="fields">

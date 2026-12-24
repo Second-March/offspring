@@ -9,6 +9,9 @@
   let errored = $state(false);
   let errorMsg = $state<string | null>(null);
   let totalDone = $state(0);
+  // What went wrong (or came out differently than asked), per file.
+  let problems = $state<{ file: string; message: string; failed: boolean }[]>([]);
+  const failures = $derived(problems.filter((p) => p.failed).length);
 
   // Step the mount lifecycle goes through. Surfaced in the UI while the
   // window is still in its pre-progress state so a stall is visibly
@@ -35,21 +38,23 @@
     errored && !!errorMsg && FFMPEG_MISSING_RE.test(errorMsg),
   );
 
-  // Grow the toast a little when we reveal the FFmpeg-missing flow so the
-  // download button + progress bar aren't cramped under a 140px window.
+  // Grow the toast when there is something to read or click: 140px fits a
+  // progress bar, not the FFmpeg download or an ffmpeg error.
   let didGrow = false;
   $effect(() => {
-    if ((ffmpegMissing || dl.active) && !didGrow) {
+    if ((ffmpegMissing || dl.active || (finished && needsReading)) && !didGrow) {
       didGrow = true;
-      void getCurrentWindow().setSize(new LogicalSize(420, 200));
+      void getCurrentWindow().setSize(new LogicalSize(420, 220));
     }
   });
 
   // Auto-close delay after the finish event. Short enough to feel snappy,
-  // long enough to glimpse the "Done" tick.
+  // long enough to glimpse the "Done" tick. Only for clean runs: a window
+  // with an error or a warning in it stays until it's dismissed. It used
+  // to go after 3 seconds, taking the only explanation with it.
   const CLOSE_DELAY_MS = 1200;
-  const ERROR_CLOSE_DELAY_MS = 3000;
-  // Hard safety net: if nothing has happened for this long, close anyway.
+  const needsReading = $derived(errored || problems.length > 0);
+  // Hard safety net: if nothing has happened for this long, give up.
   // Prevents the window from sitting there forever if the backend stalls
   // (e.g. FFmpeg command hung) or if encode-finished was missed somehow.
   const STALL_CLOSE_MS = 10 * 60 * 1000;
@@ -61,6 +66,10 @@
   // and drags the re-render along with it; as a plain `let` this is one
   // refactor away from a label that never updates.
   let didStart = $state(false);
+
+  function baseName(path: string): string {
+    return path.split(/[\\/]/).pop() || path;
+  }
 
   async function closeWindow() {
     // Try a graceful close first. If that fails — Tauri ACL rejection,
@@ -94,7 +103,9 @@
       errored = true;
       errorMsg = "Encoding appears to have stalled.";
       finished = true;
-      closeSoon(ERROR_CLOSE_DELAY_MS);
+      // This window is about to stop reporting on the job, so don't
+      // leave it running unseen.
+      api.cancelEncode().catch(() => {});
     }, STALL_CLOSE_MS);
   }
 
@@ -106,11 +117,7 @@
       clearTimeout(stallTimer);
       stallTimer = null;
     }
-    // If we can offer an inline fix (download FFmpeg), don't auto-close —
-    // let the user click the button. Otherwise auto-close as before.
-    if (!ffmpegMissing) {
-      closeSoon(errored ? ERROR_CLOSE_DELAY_MS : CLOSE_DELAY_MS);
-    }
+    if (!needsReading) closeSoon(CLOSE_DELAY_MS);
   }
 
   async function downloadFfmpeg() {
@@ -194,7 +201,7 @@
       // fire-and-forget; the actual ffmpeg kill happens inside ≤1s
       // on the Rust side regardless of whether this promise lands.
       void getCurrentWindow().onCloseRequested(() => {
-        if (didStart && !finished && !errored) {
+        if (didStart && !finished) {
           api.cancelEncode().catch(() => {});
         }
       });
@@ -202,12 +209,21 @@
       phase = "subscribing";
       // Subscribe first so we don't miss early events.
       await api.onProgress((e) => {
-        ev = e;
         armStallTimer();
-        if (e.stage === "error") {
-          errored = true;
-          errorMsg = e.message ?? errorMsg;
+        if (e.stage === "error" || e.stage === "warning") {
+          const failed = e.stage === "error";
+          if (failed) {
+            errored = true;
+            errorMsg = e.message ?? errorMsg;
+          }
+          problems.push({
+            file: baseName(e.input),
+            message: e.message ?? "Something went wrong.",
+            failed,
+          });
+          return;
         }
+        ev = e;
         // Fallback: if the very last file reports a per-file "done", schedule
         // a graceful close even if `encode-finished` never arrives. We give
         // the backend a short grace window to emit the real finished event.
@@ -284,30 +300,9 @@
       const toParam = search.get("to");
       const trimRemoveFrom = fromParam != null ? Math.max(0, parseInt(fromParam, 10) || 0) : null;
       const trimRemoveTo = toParam != null ? Math.max(0, parseInt(toParam, 10) || 0) : null;
-      const [f, presetId, customPreset, allPresets, mergeFlag, grayscaleFlag, compareFlag, overlayFlag, invertFlag, makeSquareFlag] = await Promise.all([
-        api.getPendingFiles(),
-        api.getPendingPresetId(),
-        api.getPendingCustomPreset(),
-        api.listPresets(),
-        api.getPendingMerge(),
-        api.getPendingGrayscale(),
-        api.getPendingCompare(),
-        api.getPendingOverlay(),
-        api.getPendingInvert(),
-        api.getPendingMakeSquare(),
-      ]);
-      files = f;
-      const isMerge = mergeFlag === true;
-      const isGrayscale = grayscaleFlag === true;
-      const isCompare = compareFlag === true;
-      const isOverlay = overlayFlag === true;
-      const isInvert = invertFlag === true;
-      const isMakeSquare = makeSquareFlag === true;
-      if (presetId) {
-        preset = allPresets.find((p) => p.id === presetId);
-      } else if (customPreset) {
-        preset = customPreset;
-      }
+      const [job, allPresets] = await Promise.all([api.getPendingJob(), api.listPresets()]);
+      files = job.files;
+      preset = job.custom_preset ?? allPresets.find((p) => p.id === job.preset_id);
 
       if (files.length === 0) {
         // Nothing to do — close immediately so we don't leave a blank dialog.
@@ -315,55 +310,37 @@
         closeSoon(0);
         return;
       }
-      // Tool paths derive their own settings from the inputs, so they
-      // don't need a resolved preset.
-      const isTool = isMerge || isGrayscale || isCompare || isOverlay || isTrim || isInvert || isMakeSquare || isModifyFromUrl || isCompareGridFromUrl;
-      if (!isTool && !preset) {
-        errored = true;
-        errorMsg = `No preset was resolved (presetId=${presetId ?? "null"}, customPreset=${customPreset ? "present" : "null"}). The shortcut may be stale.`;
-        finish(0);
-        return;
-      }
-      if (isMerge && files.length < 2) {
-        errored = true;
-        errorMsg = "Merge needs at least two files. Select two or more and try again.";
-        finish(0);
-        return;
-      }
-      if (isCompare && files.length < 2) {
-        errored = true;
-        errorMsg = "Compare needs at least two files. Select two or more and try again.";
-        finish(0);
-        return;
-      }
-
-      // Mode resolution, most-explicit first.
-      //
-      // The `?mode=` parameter is set by the dialog that navigated us
-      // here THIS time, so it is unambiguous. The is* flags below it come
-      // from process-global "pending" state on the Rust side, which
-      // outlives the job that set it — so a leftover `pending_grayscale`
-      // used to be matched before `mode=modify` and quietly ran the wrong
-      // tool on the user's files. Explicit mode always wins.
-      const mode: string = isTrim
+      // A dialog that turned itself into this page put its parameters in
+      // the URL; tools without a dialog are named by the job itself.
+      const mode = isTrim
         ? "trim"
         : isCompareGridFromUrl
           ? "compare-grid"
           : isModifyFromUrl
             ? "modify"
-            : isMerge
-              ? "merge"
-              : isGrayscale
-                ? "greyscale"
-                : isCompare
-                  ? "compare"
-                  : isOverlay
-                    ? "overlay"
-                    : isInvert
-                      ? "invert"
-                      : isMakeSquare
-                        ? "make-square"
-                        : "encode";
+            : (job.tool ?? "encode");
+      // Tools derive their own settings from the inputs, so only a
+      // plain encode needs a resolved preset.
+      if (mode === "encode" && !preset) {
+        errored = true;
+        errorMsg = job.preset_id
+          ? `The preset "${job.preset_id}" no longer exists. The menu entry is out of date.`
+          : "No preset was chosen.";
+        finish(0);
+        return;
+      }
+      if (mode === "merge" && files.length < 2) {
+        errored = true;
+        errorMsg = "Merge needs at least two files. Select two or more and try again.";
+        finish(0);
+        return;
+      }
+      if (mode === "compare" && files.length < 2) {
+        errored = true;
+        errorMsg = "Compare needs at least two files. Select two or more and try again.";
+        finish(0);
+        return;
+      }
       phase = `starting ${mode}`;
       armStallTimer();
       didStart = true;
@@ -435,25 +412,7 @@
       } else {
         await api.encode(files, preset!);
       }
-      phase = isTrim
-        ? "trimming"
-        : isMerge
-          ? "merging"
-          : isGrayscale
-            ? "greyscaling"
-            : isCompareGridFromUrl
-              ? "stacking grid"
-              : isCompare
-                ? "stacking"
-                : isOverlay
-                  ? "overlaying"
-                  : isInvert
-                    ? "inverting"
-                    : isMakeSquare
-                      ? "making square"
-                      : isModifyFromUrl
-                        ? "modifying"
-                        : "encoding";
+      phase = "encoding";
     } catch (err) {
       // Anything that throws — listen(), invoke() failure, serde rejection,
       // FFmpeg-not-found — lands here and surfaces to the user.
@@ -477,7 +436,9 @@
     // forget) — the user wants the window gone NOW, not after a
     // graceful shutdown. The cancel propagates inside ≤1s either
     // way; the window close happens immediately.
-    if (didStart && !finished && !errored) {
+    // One failed file doesn't end a batch, so `errored` says nothing
+    // about whether there is still something to cancel.
+    if (didStart && !finished) {
       try { await api.cancelEncode(); } catch { /* fire-and-forget */ }
     }
     void closeWindow();
@@ -487,30 +448,43 @@
 <main class="toast">
   {#if finished}
     <div class="state done">
-      <div class="mark" class:err={errored}>{errored ? "!" : "✓"}</div>
+      <div class="mark" class:err={errored} class:warn={!errored && needsReading}>
+        {needsReading ? "!" : "✓"}
+      </div>
       <div class="state-text">
         <h2>
           {#if dl.done}
             FFmpeg installed
           {:else if ffmpegMissing}
             FFmpeg is missing
+          {:else if errored && totalDone > 1}
+            {failures} of {totalDone} files failed
           {:else if errored}
-            Finished with errors
+            That didn't work
+          {:else if needsReading}
+            Done, with a note
           {:else}
             Done
           {/if}
         </h2>
-        <p class="muted">
-          {#if dl.done}
-            Re-send your files to finish the conversion.
-          {:else if ffmpegMissing}
-            Offspring needs FFmpeg (~80 MB) to convert. Download it now?
-          {:else if errored && errorMsg}
-            {errorMsg}
-          {:else}
-            {totalDone} file{totalDone === 1 ? "" : "s"} processed
-          {/if}
-        </p>
+        {#if dl.done}
+          <p class="muted">Re-send your files to finish the conversion.</p>
+        {:else if ffmpegMissing}
+          <p class="muted">Offspring needs FFmpeg (~160 MB) to convert. Download it now?</p>
+        {:else if needsReading}
+          <div class="problems">
+            {#each problems as p}
+              <p><strong>{p.file}</strong> {p.message}</p>
+            {:else}
+              <p>{errorMsg}</p>
+            {/each}
+          </div>
+          <div class="actions-row">
+            <button class="ghost" onclick={close}>Close</button>
+          </div>
+        {:else}
+          <p class="muted">{totalDone} file{totalDone === 1 ? "" : "s"} processed</p>
+        {/if}
 
         {#if ffmpegMissing && !dl.active && !dl.done}
           <div class="actions-row">
@@ -546,7 +520,7 @@
       <button class="ghost tiny-btn" onclick={close} aria-label="Close">✕</button>
     </header>
     <div class="filename" title={ev.input}>
-      {ev.input.split(/[\\/]/).pop()}
+      {baseName(ev.input)}
     </div>
     <div class="bar">
       <div
@@ -610,15 +584,23 @@
     padding: 10px 2px;
   }
   .state-text { min-width: 0; flex: 1; }
-  .state-text p {
-    white-space: normal;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    font-size: var(--fs-12);
+  .state-text p { font-size: var(--fs-12); }
+  /* ffmpeg errors run to many lines: scroll them, and let them be
+     selected so they can be pasted into a bug report. */
+  .problems {
+    max-height: 112px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    color: var(--c-text-2);
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  .problems p {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .mark {
     width: 28px; height: 28px;
@@ -631,6 +613,7 @@
     flex-shrink: 0;
   }
   .mark.err { background: var(--c-danger); }
+  .mark.warn { background: var(--c-warning, #d97706); }
   .state h2 { font-size: var(--fs-16); margin-bottom: 1px; }
 
   .actions-row {

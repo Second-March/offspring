@@ -6,6 +6,7 @@
 //! launch. Fire-and-forget — the child runs independently and we
 //! return quickly so the menu animation doesn't hitch.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -115,134 +116,85 @@ fn report_spawn_failure(result: std::io::Result<std::process::Child>, exe: &str)
     message_box(&text);
 }
 
-pub fn spawn_preset(preset_id: &str, files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
+/// Longest file list handed to one process, in UTF-16 units. Windows caps
+/// a whole command line at 32,767; the difference leaves room for the exe
+/// path, the verb and a preset id.
+const MAX_FILE_ARGS: usize = 30_000;
+
+/// Split a selection into groups that each fit on one command line.
+///
+/// A few hundred frames of a render are enough to go over, and
+/// CreateProcess then fails outright — which used to surface as a message
+/// telling the user to reinstall. The app folds instances that start
+/// together into one job, so the groups still arrive as one selection.
+fn command_line_groups(files: &[PathBuf]) -> Vec<&[PathBuf]> {
+    let mut groups = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    for (i, f) in files.iter().enumerate() {
+        // Two quotes and a separating space.
+        let cost = f.as_os_str().encode_wide().count() + 3;
+        if used + cost > MAX_FILE_ARGS && i > start {
+            groups.push(&files[start..i]);
+            (start, used) = (i, 0);
+        }
+        used += cost;
     }
+    if start < files.len() {
+        groups.push(&files[start..]);
+    }
+    groups
+}
+
+fn spawn(verb: &[&str], files: &[PathBuf]) {
     let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("preset").arg("--id").arg(preset_id);
-    for f in files {
-        cmd.arg(f);
+    for group in command_line_groups(files) {
+        let result = Command::new(&exe).args(verb).args(group).spawn();
+        let failed = result.is_err();
+        report_spawn_failure(result, &exe);
+        if failed {
+            return;
+        }
     }
-    report_spawn_failure(cmd.spawn(), &exe);
+}
+
+pub fn spawn_preset(preset_id: &str, files: &[PathBuf]) {
+    spawn(&["preset", "--id", preset_id], files);
 }
 
 pub fn spawn_custom(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("custom");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["custom"], files);
 }
 
 pub fn spawn_merge(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("merge");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["merge"], files);
 }
 
 pub fn spawn_grayscale(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("grayscale");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["grayscale"], files);
 }
 
 pub fn spawn_compare(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("compare");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["compare"], files);
 }
 
 pub fn spawn_overlay(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("overlay");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["overlay"], files);
 }
 
 pub fn spawn_trim(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("trim");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["trim"], files);
 }
 
 pub fn spawn_invert(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("invert");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["invert"], files);
 }
 
 pub fn spawn_make_square(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("make-square");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["make-square"], files);
 }
 
 pub fn spawn_modify(files: &[PathBuf]) {
-    if files.is_empty() {
-        return;
-    }
-    let Some(exe) = read_exe_path() else { return };
-    let mut cmd = Command::new(&exe);
-    cmd.arg("modify");
-    for f in files {
-        cmd.arg(f);
-    }
-    report_spawn_failure(cmd.spawn(), &exe);
+    spawn(&["modify"], files);
 }
 
 /// Launch the main Offspring UI (the Settings window). No file args —
@@ -253,4 +205,29 @@ pub fn spawn_settings() {
     let mut cmd = Command::new(&exe);
     cmd.arg("settings");
     report_spawn_failure(cmd.spawn(), &exe);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_selections_are_split_without_losing_or_reordering_files() {
+        let files: Vec<PathBuf> = (0..1000)
+            .map(|n| PathBuf::from(format!(r"D:\renders\project\shot_010\beauty\shot_010_beauty.{n:04}.png")))
+            .collect();
+        let groups = command_line_groups(&files);
+        assert!(groups.len() > 1);
+        for g in &groups {
+            let len: usize = g.iter().map(|f| f.as_os_str().len() + 3).sum();
+            assert!(len <= MAX_FILE_ARGS, "{len}");
+        }
+        assert_eq!(groups.concat(), files);
+    }
+
+    #[test]
+    fn a_normal_selection_stays_in_one_process() {
+        assert_eq!(command_line_groups(&[PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]).len(), 1);
+        assert!(command_line_groups(&[]).is_empty());
+    }
 }

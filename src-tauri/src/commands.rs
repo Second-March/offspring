@@ -1,12 +1,20 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::Serialize;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::bootstrap;
 use crate::defaults;
 use crate::ffmpeg::{self, EncodeInput, ProgressEvent};
 use crate::integration;
+use crate::jobs;
+use crate::natural;
 use crate::paths;
-use crate::presets::{self, GuidesConfig, OverlayConfig, Preset, Settings, TrimLast};
+use crate::pending::{Action, PendingJob, PendingJobInfo, PendingState};
+use crate::presets::{
+    self, Format, GuidesConfig, OverlayConfig, OverlayTool, Preset, SequenceTool, Settings,
+};
 use crate::sequence;
 
 #[derive(Serialize)]
@@ -193,24 +201,14 @@ pub fn save_custom_last(preset: Preset) -> Result<(), String> {
     presets::save_custom_last(&preset).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn get_trim_last() -> Result<TrimLast, String> {
-    presets::load_trim_last().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn save_trim_last(trim: TrimLast) -> Result<(), String> {
-    presets::save_trim_last(&trim).map_err(|e| e.to_string())
-}
-
 /// Re-apply every shell integration (context menu, SendTo, modern menu)
 /// from current on-disk state. Exposed so Settings UI can offer a
 /// "Re-sync right-click menus" button when things drift — e.g. the user
 /// deleted a shortcut manually and wants it back.
 #[tauri::command]
 pub fn sync_integrations() -> Result<(), String> {
-    let ps = presets::load_presets().map_err(|e| e.to_string())?;
-    let settings = presets::load_settings().unwrap_or_default();
+    let ps = presets_for_sync()?;
+    let settings = settings_for_sync()?;
     integration::sync_all(&ps, &settings).map_err(|e| e.to_string())
 }
 
@@ -258,8 +256,11 @@ pub fn restart_explorer() -> Result<(), String> {
 #[tauri::command]
 pub fn setup_modern_menu() -> Result<(), String> {
     integration::modern_menu::trust_cert_user_scope().map_err(|e| e.to_string())?;
-    let presets_list = presets::load_presets().unwrap_or_default();
-    let mut settings = presets::load_settings().unwrap_or_default();
+    let presets_list = presets::load_presets().map_err(|e| e.to_string())?;
+    // Not `unwrap_or_default`: these settings are written back below, so
+    // a file we couldn't read would be replaced by the defaults.
+    let mut settings = presets::load_settings()
+        .map_err(|e| format!("Couldn't read your settings, so nothing was changed: {e}"))?;
     // Register against a modern-menu-enabled *view* of the settings
     // without committing it. `sync` only reads the split-layout field
     // today, but setting the flag here keeps the value we register
@@ -438,19 +439,18 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Abort any in-flight ffmpeg encode ASAP. Sets the process-wide
-/// cancel flag in `ffmpeg.rs`; the next `run_with_progress` poll tick
-/// (≤1s) kills the child process and bails. The encode function then
-/// cleans up the partial output file via `cleanup_partial_output` so
-/// the user isn't left with a 0-byte / truncated .mp4 / .gif / etc.
+/// Abort the calling window's encode ASAP. The next poll tick in
+/// `run_with_progress` (≤1s) kills the child process and bails, and the
+/// encode function then removes the partial output so the user isn't
+/// left with a truncated .mp4 / .gif / etc.
 ///
 /// Called by the progress window when the user clicks ✕ during an
-/// active encode (the window's close handler routes through here
-/// before invoking close()). Safe to call when no encode is running —
-/// the flag is just a boolean, and the next encode resets it on entry.
+/// active encode. The window closes straight away; `lib.rs` keeps the
+/// process alive until the job has actually wound down. Encodes shown in
+/// other windows are untouched, and it is safe to call with none running.
 #[tauri::command]
-pub fn cancel_encode() {
-    ffmpeg::request_cancel();
+pub fn cancel_encode(window: WebviewWindow) {
+    jobs::cancel(window.label());
 }
 
 /// macOS: probe whether the user has ticked the "Offspring…" entry in
@@ -536,103 +536,148 @@ pub async fn pick_watermark_file(app: tauri::AppHandle) -> Result<Option<String>
     Ok(picked.and_then(|p| p.into_path().ok().map(|pb| pb.to_string_lossy().into_owned())))
 }
 
-#[tauri::command]
-pub fn encode(
+/// Sends a job's progress to the window that shows it, and only there.
+struct Report {
     app: tauri::AppHandle,
-    files: Vec<String>,
-    preset: Preset,
-) -> Result<(), String> {
-    ffmpeg::reset_cancel();
+    window: String,
+}
+
+impl Report {
+    fn emit<T: Serialize + Clone>(&self, event: &str, payload: T) {
+        let _ = self
+            .app
+            .emit_to(EventTarget::webview_window(&self.window), event, payload);
+    }
+
+    fn progress(&self, ev: ProgressEvent) {
+        self.emit("encode-progress", ev);
+    }
+
+    /// Surface a failure so the UI can show an error state rather than
+    /// silently skipping the file and reporting "Done".
+    fn error(&self, file_index: usize, total_files: usize, input: String, e: anyhow::Error) {
+        self.progress(ProgressEvent {
+            file_index,
+            total_files,
+            input,
+            stage: "error".into(),
+            percent: None,
+            message: Some(e.to_string()),
+        });
+    }
+}
+
+/// Run `body` as an encode job belonging to `window`. `body` returns the
+/// number of files it handled.
+///
+/// Everything slow belongs INSIDE `body`, probing included: plain
+/// (non-async) Tauri commands run on the main thread, so an ffprobe per
+/// file ahead of the spawn froze every window until the last one was done.
+fn spawn_job(window: &WebviewWindow, body: impl FnOnce(&Report) -> usize + Send + 'static) {
+    let report = Report {
+        app: window.app_handle().clone(),
+        window: window.label().to_string(),
+    };
+    let job = jobs::register(&report.window);
+    std::thread::spawn(move || {
+        let total = job.run(|| body(&report));
+        report.emit("encode-finished", total);
+        exit_if_idle(&report.app);
+    });
+}
+
+/// Quit once there is nothing left to show or do. The process outlives
+/// its last window while a cancelled job winds down (see the exit handler
+/// in `lib.rs`), so whoever finishes last has to turn off the lights.
+pub fn exit_if_idle(app: &tauri::AppHandle) {
+    let waiting = app
+        .try_state::<PendingState>()
+        .is_some_and(|s| s.has_incoming());
+    if jobs::active() == 0 && !waiting && app.webview_windows().is_empty() {
+        app.exit(0);
+    }
+}
+
+/// Settings plus the ffmpeg to run them with, or the reason there's none.
+fn encode_env() -> Result<(Settings, PathBuf), String> {
     let settings = presets::load_settings().unwrap_or_default();
     let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
+    Ok((settings, ffmpeg_path))
+}
 
-    // Sequence auto-detection: when the Sequence tool is enabled, map
-    // each input to an EncodeInput. Image frames that match a sibling
-    // run become Sequence variants (ffmpeg reads the whole numbered
-    // pattern). Non-images and single frames pass through as File. We
-    // also dedupe frames that belong to the same sequence so one
-    // right-click on three frames of the same run doesn't trigger three
-    // identical encodes.
-    let tools = settings.tools.clone();
+fn to_paths(files: Vec<String>) -> Vec<PathBuf> {
+    files.into_iter().map(PathBuf::from).collect()
+}
+
+/// Encode `items` one after another, each through the preset `plan`
+/// gives it. A failure is reported against its own file and the batch
+/// carries on; a cancel stops it.
+fn encode_batch<T>(
+    report: &Report,
+    ffmpeg_path: &Path,
+    settings: &Settings,
+    items: Vec<T>,
+    plan: impl Fn(T) -> (EncodeInput, Preset),
+) -> usize {
+    let total = items.len();
+    for (i, item) in items.into_iter().enumerate() {
+        if jobs::is_cancelled() {
+            break;
+        }
+        let (input, preset) = plan(item);
+        let duration = input.duration_hint(ffmpeg_path);
+        let result = ffmpeg::encode_file(
+            ffmpeg_path,
+            &input,
+            &preset,
+            settings,
+            duration,
+            i + 1,
+            total,
+            |ev| report.progress(ev),
+        );
+        if let Err(e) = result {
+            report.error(i + 1, total, input.display(), e);
+        }
+    }
+    total
+}
+
+/// Turn a selection into encoder inputs, expanding numbered frames into
+/// whole sequences where that makes sense.
+///
+/// It only does for formats that have a timeline. An image preset gives
+/// one image per file, so its inputs are always taken as selected —
+/// expanding them collapsed a selection of `IMG_0001…0050.jpg` into a
+/// single output, and made a click on `IMG_0003.jpg` convert whichever
+/// photo in the folder came first.
+fn resolve_inputs(files: Vec<PathBuf>, preset: &Preset, tool: &SequenceTool) -> Vec<EncodeInput> {
+    if !tool.enabled || preset.format == Format::Image {
+        return files.into_iter().map(EncodeInput::File).collect();
+    }
     // Preset-fps wins over the sequence tool's default. The preset
     // field is integer (Option<u32>); the tool default is float so
     // VFX rates like 23.976 / 29.97 are expressible for MP4 presets
     // that leave `fps` unset.
-    let preset_fps: f32 = preset
-        .fps
-        .map(|f| f as f32)
-        .unwrap_or(tools.sequence.default_fps);
-    let raw_paths: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
-    let collapsed = if tools.sequence.enabled {
-        sequence::dedupe_sequence_frames(&raw_paths, tools.sequence.min_digits)
-    } else {
-        raw_paths
-    };
-    std::thread::spawn(move || {
-        // Sequence detection walks the containing directory, so it is
-        // filesystem work that must not run on the thread dispatching a
-        // plain Tauri command (the main thread, in Tauri v2). One shared
-        // `DirCache` also means a 500-frame selection lists its folder
-        // once instead of 500 times.
-        let mut cache = sequence::DirCache::new();
-        let inputs: Vec<EncodeInput> = collapsed
-            .into_iter()
-            .map(|p| {
-                if tools.sequence.enabled {
-                    match sequence::detect_cached(&p, tools.sequence.min_digits, &mut cache) {
-                        Some(info) => EncodeInput::Sequence { info, fps: preset_fps },
-                        None => EncodeInput::File(p),
-                    }
-                } else {
-                    EncodeInput::File(p)
-                }
-            })
-            .collect();
-        let total = inputs.len();
+    let fps = preset.fps.map_or(tool.default_fps, |f| f as f32);
+    sequence::collapse(files, tool.min_digits)
+        .into_iter()
+        .map(|(file, info)| match info {
+            Some(info) => EncodeInput::sequence(info, fps),
+            None => EncodeInput::File(file),
+        })
+        .collect()
+}
 
-        for (i, input) in inputs.iter().enumerate() {
-            // Stop the batch on cancel instead of walking the rest of the
-            // selection. Without this, cancelling file 2 of 20 still
-            // spawned ffmpeg for files 3..20 — each one killed on its
-            // first cancel check — so the user got eighteen spurious
-            // "Encode cancelled." errors and a long wait for a batch they
-            // had already stopped.
-            if ffmpeg::is_cancelled() {
-                break;
-            }
-            let duration = input.duration_hint(&ffmpeg_path);
-            let app_cl = app.clone();
-            let result = ffmpeg::encode_file(
-                &ffmpeg_path,
-                input,
-                &preset,
-                &settings,
-                duration,
-                i + 1,
-                total,
-                move |ev: ProgressEvent| {
-                    let _ = app_cl.emit("encode-progress", ev);
-                },
-            );
-            if let Err(e) = result {
-                // Surface per-file failures so the UI can show an error state
-                // rather than silently skipping them and reporting "Done".
-                let _ = app.emit(
-                    "encode-progress",
-                    ProgressEvent {
-                        file_index: i + 1,
-                        total_files: total,
-                        input: input.display(),
-                        stage: "error".into(),
-                        percent: None,
-                        message: Some(e.to_string()),
-                    },
-                );
-            }
-        }
-        let _ = app.emit("encode-finished", total);
+#[tauri::command]
+pub fn encode(window: WebviewWindow, files: Vec<String>, preset: Preset) -> Result<(), String> {
+    let (settings, ffmpeg_path) = encode_env()?;
+    spawn_job(&window, move |report| {
+        let inputs = resolve_inputs(to_paths(files), &preset, &settings.tools.sequence);
+        encode_batch(report, &ffmpeg_path, &settings, inputs, |input| {
+            (input, preset.clone())
+        })
     });
-
     Ok(())
 }
 
@@ -651,22 +696,17 @@ pub fn encode(
 /// Explorer. Output lives next to the first sorted file, named
 /// `<first-stem>_merged.<ext>` (with `_NN` suffix if that exists).
 #[tauri::command]
-pub fn encode_merge(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-) -> Result<(), String> {
+pub fn encode_merge(window: WebviewWindow, files: Vec<String>) -> Result<(), String> {
     if files.len() < 2 {
         return Err("Merge needs at least two files".into());
     }
+    let mut files = to_paths(files);
     // Refuse image-only selections. Concatenating stills isn't well-
     // defined (strip? grid? animation?) and is best left to the
     // Compare tool (horizontal stack) or future dedicated tools. If
     // the selection mixes images and videos we let it through — the
     // video path can handle stills as one-frame inputs.
-    if files
-        .iter()
-        .all(|f| ffmpeg::is_image_path(std::path::Path::new(f)))
-    {
+    if files.iter().all(|f| ffmpeg::is_image_path(f)) {
         return Err(
             "Merge concatenates videos in time, which doesn't apply to \
              still images. Try the Compare tool to stack images side-by-\
@@ -674,274 +714,121 @@ pub fn encode_merge(
                 .into(),
         );
     }
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
+    let (settings, ffmpeg_path) = encode_env()?;
 
-    // Sort by filename so the merge order is predictable regardless of
-    // which order Explorer happened to pass the selection in.
-    let mut sorted: Vec<std::path::PathBuf> =
-        files.iter().map(std::path::PathBuf::from).collect();
-    sorted.sort_by(|a, b| {
-        a.file_name()
-            .unwrap_or_default()
-            .cmp(b.file_name().unwrap_or_default())
+    // Merge order is the order the files appear in the folder, whatever
+    // order Explorer happened to pass the selection in.
+    natural::sort_paths(&mut files);
+
+    spawn_job(&window, move |report| {
+        let label = format!("merge: {} files", files.len());
+        if let Err(e) = run_merge(report, &ffmpeg_path, &settings, &files) {
+            report.error(1, 1, label, e);
+        }
+        1
     });
+    Ok(())
+}
 
-    let first = sorted.first().cloned().ok_or("no files after sort")?;
-    let output_dir = first
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .to_path_buf();
-    let first_stem = first
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("merged")
-        .to_string();
-    let output_stem = format!("{first_stem}_merged");
-
-    let first_ext = first
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4")
-        .to_ascii_lowercase();
-    let is_gif = first_ext == "gif";
+fn run_merge(
+    report: &Report,
+    ffmpeg_path: &Path,
+    settings: &Settings,
+    files: &[PathBuf],
+) -> anyhow::Result<()> {
+    let first = &files[0];
+    let output_dir = first.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("merged");
+    let output_stem = format!("{stem}_merged");
 
     // Best-effort: sum ffprobe durations so the progress bar has a
     // denominator. If any probe fails we just pass None.
-    let mut total_dur: Option<f64> = Some(0.0);
-    for p in &sorted {
-        match ffmpeg::probe_duration(&ffmpeg_path, p) {
-            Some(d) => {
-                if let Some(t) = total_dur.as_mut() {
-                    *t += d;
-                }
-            }
-            None => total_dur = None,
-        }
-    }
+    let total_dur: Option<f64> = files
+        .iter()
+        .map(|p| ffmpeg::probe_duration(ffmpeg_path, p))
+        .sum();
 
+    let is_gif = first
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
     if is_gif {
         // GIF path: keep the concat-demuxer flow. Works for matching
         // inputs (the common case when GIFs come from the same source
         // pipeline) and preserves palette behavior.
-        let preset = ffmpeg::derive_merge_preset(&ffmpeg_path, &first);
-        let list_path = paths::local_data_dir()
-            .map_err(|e| e.to_string())?
-            .join(format!("merge-list-{}.txt", std::process::id()));
-        let list_body: String = sorted
-            .iter()
-            .map(|p| {
-                let s = p.display().to_string();
-                // ffmpeg's concat demuxer parses `\` as the escape
-                // character inside single-quoted strings, so we have to
-                // double any literal backslashes before they reach the
-                // file. Then close-and-reopen the quote pair around any
-                // `'`, and finally drop control characters that could
-                // otherwise inject a new `file '...'` line into the
-                // listing.
-                let mut escaped = String::with_capacity(s.len());
-                for c in s.chars() {
-                    if (c as u32) < 0x20 {
-                        // CR/LF/etc. shouldn't appear in Windows paths,
-                        // but if a hostile filename reached us through
-                        // some other channel, swallowing them keeps the
-                        // listing single-line.
-                        continue;
-                    }
-                    match c {
-                        '\\' => escaped.push_str("\\\\"),
-                        '\'' => escaped.push_str("'\\''"),
-                        _ => escaped.push(c),
-                    }
-                }
-                format!("file '{escaped}'\n")
-            })
-            .collect();
-        std::fs::write(&list_path, list_body)
-            .map_err(|e| format!("writing concat list: {e}"))?;
-
+        let preset = ffmpeg::derive_merge_preset(ffmpeg_path, first);
+        let list = ffmpeg::TempFile::new("merge", "list.txt");
+        let body: String = files.iter().map(|p| sequence::concat_entry(p)).collect();
+        std::fs::write(&list.0, body)?;
         let input = EncodeInput::Concat {
-            list_path: list_path.clone(),
+            list_path: list.0.clone(),
             output_dir,
             output_stem,
             total_duration_s: total_dur,
         };
-
-        std::thread::spawn(move || {
-            let app_cl = app.clone();
-            let result = ffmpeg::encode_file(
-                &ffmpeg_path,
-                &input,
-                &preset,
-                &settings,
-                total_dur,
-                1,
-                1,
-                move |ev: ProgressEvent| {
-                    let _ = app_cl.emit("encode-progress", ev);
-                },
-            );
-            if let Err(e) = result {
-                let _ = app.emit(
-                    "encode-progress",
-                    ProgressEvent {
-                        file_index: 1,
-                        total_files: 1,
-                        input: input.display(),
-                        stage: "error".into(),
-                        percent: None,
-                        message: Some(e.to_string()),
-                    },
-                );
-            }
-            let _ = std::fs::remove_file(&list_path);
-            let _ = app.emit("encode-finished", 1usize);
-        });
+        ffmpeg::encode_file(ffmpeg_path, &input, &preset, settings, total_dur, 1, 1, |ev| {
+            report.progress(ev)
+        })?;
         return Ok(());
     }
 
     // MP4 path: concat filter with per-input normalization.
-    let probe = ffmpeg::probe_video(&ffmpeg_path, &first);
-    let target_w = probe.width.unwrap_or(1280);
-    let target_h = probe.height.unwrap_or(720);
-    let target_fps = probe.fps.unwrap_or(30);
-    let output_path =
-        ffmpeg::unique_output_path(&output_dir.join(format!("{output_stem}.mp4")));
-    let input_display = format!("merge: {} files", sorted.len());
-    let verbosity = settings
-        .verbosity
-        .clone()
-        .unwrap_or_else(|| "warning".into());
-
-    std::thread::spawn(move || {
-        let app_cl = app.clone();
-        let result = ffmpeg::encode_merge_filter(
-            &ffmpeg_path,
-            &sorted,
-            &output_path,
-            target_w,
-            target_h,
-            target_fps,
-            23,
-            "medium",
-            "128k",
-            &verbosity,
-            total_dur,
-            move |ev: ProgressEvent| {
-                let _ = app_cl.emit("encode-progress", ev);
-            },
-        );
-        if let Err(e) = result {
-            let _ = app.emit(
-                "encode-progress",
-                ProgressEvent {
-                    file_index: 1,
-                    total_files: 1,
-                    input: input_display,
-                    stage: "error".into(),
-                    percent: None,
-                    message: Some(e.to_string()),
-                },
-            );
-        }
-        let _ = app.emit("encode-finished", 1usize);
-    });
-
-    Ok(())
+    let probe = ffmpeg::probe_video(ffmpeg_path, first);
+    ffmpeg::encode_merge_filter(
+        ffmpeg_path,
+        files,
+        &ffmpeg::unique_output_path(&output_dir.join(format!("{output_stem}.mp4"))),
+        probe.width.unwrap_or(1280),
+        probe.height.unwrap_or(720),
+        probe.fps.unwrap_or(30),
+        23,
+        "medium",
+        "128k",
+        settings.verbosity.as_deref().unwrap_or("warning"),
+        total_dur,
+        |ev| report.progress(ev),
+    )
 }
 
 /// Encode each input to a greyscale copy, inheriting format, dimensions
-/// and fps from the source. Per-file — no concat. Runs through the same
-/// `encode_file` pipeline as preset encodes, so all the usual machinery
-/// (progress events, sequence auto-detect, pix_fmt fix) applies.
+/// and fps from the source. Per-file — no concat, and numbered images
+/// stay separate images. Runs through the same `encode_file` pipeline as
+/// preset encodes.
 #[tauri::command]
-pub fn encode_grayscale(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-) -> Result<(), String> {
+pub fn encode_grayscale(window: WebviewWindow, files: Vec<String>) -> Result<(), String> {
     if files.is_empty() {
         return Err("Greyscale needs at least one file".into());
     }
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-
-    let tools = settings.tools.clone();
-    let raw_paths: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
-    let collapsed = if tools.sequence.enabled {
-        sequence::dedupe_sequence_frames(&raw_paths, tools.sequence.min_digits)
-    } else {
-        raw_paths
-    };
-
-    std::thread::spawn(move || {
-        // Derive a per-file preset so each input keeps its own format /
-        // dimensions / fps rather than being forced to match the first.
-        //
-        // This runs INSIDE the worker thread. `derive_grayscale_preset`
-        // spawns an ffprobe per file and `sequence::detect` walks the
-        // directory, and doing that before the spawn meant a plain
-        // (non-async) Tauri command — which Tauri v2 dispatches on the
-        // main thread — held the UI hostage for the whole batch. On a
-        // fifty-image selection that was seconds of completely frozen
-        // windows before the first progress event appeared.
-        let mut cache = sequence::DirCache::new();
-        let jobs: Vec<(EncodeInput, Preset)> = collapsed
-            .into_iter()
-            .map(|p| {
-                let preset = ffmpeg::derive_grayscale_preset(&ffmpeg_path, &p);
-                let input = if tools.sequence.enabled {
-                    match sequence::detect_cached(&p, tools.sequence.min_digits, &mut cache) {
-                        Some(info) => EncodeInput::Sequence {
-                            info,
-                            fps: preset
-                                .fps
-                                .map(|f| f as f32)
-                                .unwrap_or(tools.sequence.default_fps),
-                        },
-                        None => EncodeInput::File(p),
-                    }
-                } else {
-                    EncodeInput::File(p)
-                };
-                (input, preset)
-            })
-            .collect();
-        let total = jobs.len();
-
-        for (i, (input, preset)) in jobs.iter().enumerate() {
-            let duration = input.duration_hint(&ffmpeg_path);
-            let app_cl = app.clone();
-            let result = ffmpeg::encode_file(
-                &ffmpeg_path,
-                input,
-                preset,
-                &settings,
-                duration,
-                i + 1,
-                total,
-                move |ev: ProgressEvent| {
-                    let _ = app_cl.emit("encode-progress", ev);
-                },
-            );
-            if let Err(e) = result {
-                let _ = app.emit(
-                    "encode-progress",
-                    ProgressEvent {
-                        file_index: i + 1,
-                        total_files: total,
-                        input: input.display(),
-                        stage: "error".into(),
-                        percent: None,
-                        message: Some(e.to_string()),
-                    },
-                );
-            }
-        }
-        let _ = app.emit("encode-finished", total);
+    let (settings, ffmpeg_path) = encode_env()?;
+    spawn_job(&window, move |report| {
+        encode_batch(report, &ffmpeg_path, &settings, to_paths(files), |p| {
+            let preset = ffmpeg::derive_grayscale_preset(&ffmpeg_path, &p);
+            (EncodeInput::File(p), preset)
+        })
     });
+    Ok(())
+}
 
+/// Tools that turn the whole selection into ONE output: run `body` over
+/// the sorted files and report a failure against the first of them.
+fn spawn_single_output(
+    window: &WebviewWindow,
+    files: Vec<String>,
+    body: impl FnOnce(&Path, &[PathBuf], &Settings, &Report) -> anyhow::Result<PathBuf> + Send + 'static,
+) -> Result<(), String> {
+    let (settings, ffmpeg_path) = encode_env()?;
+    let mut paths = to_paths(files);
+    // Sort by filename so output order is predictable regardless of
+    // Explorer's click-order. Users naturally expect v01 → v02 → v03
+    // to stack left-to-right in that order, not whatever sequence
+    // Explorer happened to enumerate them in.
+    natural::sort_paths(&mut paths);
+    spawn_job(window, move |report| {
+        if let Err(e) = body(&ffmpeg_path, &paths, &settings, report) {
+            let first = paths.first().map(|p| p.display().to_string());
+            report.error(1, 1, first.unwrap_or_default(), e);
+        }
+        1
+    });
     Ok(())
 }
 
@@ -950,60 +837,13 @@ pub fn encode_grayscale(
 /// does not go through `encode_file`. Output is named
 /// `<first-stem>_compare.<ext>` in the first file's directory.
 #[tauri::command]
-pub fn encode_compare(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-) -> Result<(), String> {
+pub fn encode_compare(window: WebviewWindow, files: Vec<String>) -> Result<(), String> {
     if files.len() < 2 {
         return Err("Compare needs at least two files".into());
     }
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-    let mut paths: Vec<std::path::PathBuf> =
-        files.iter().map(std::path::PathBuf::from).collect();
-    // Sort by filename so output order is predictable regardless of
-    // Explorer's click-order. Users naturally expect v01 → v02 → v03
-    // to stack left-to-right in that order, not whatever sequence
-    // Explorer happened to enumerate them in. Case-insensitive so
-    // "Clip_A.mp4" and "clip_b.mp4" sort together cleanly.
-    paths.sort_by_key(|p| {
-        p.file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
-    });
-
-    std::thread::spawn(move || {
-        let app_cl = app.clone();
-        let result = ffmpeg::encode_compare_files(
-            &ffmpeg_path,
-            &paths,
-            &settings,
-            move |ev: ProgressEvent| {
-                let _ = app_cl.emit("encode-progress", ev);
-            },
-        );
-        if let Err(e) = result {
-            let first_display = paths
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let _ = app.emit(
-                "encode-progress",
-                ProgressEvent {
-                    file_index: 1,
-                    total_files: 1,
-                    input: first_display,
-                    stage: "error".into(),
-                    percent: None,
-                    message: Some(e.to_string()),
-                },
-            );
-        }
-        let _ = app.emit("encode-finished", 1usize);
-    });
-
-    Ok(())
+    spawn_single_output(&window, files, |ffmpeg_path, paths, settings, report| {
+        ffmpeg::encode_compare_files(ffmpeg_path, paths, settings, |ev| report.progress(ev))
+    })
 }
 
 /// Compare-grid tool: arrange N>=3 clips into a `cols`-wide grid
@@ -1014,10 +854,10 @@ pub fn encode_compare(
 /// to /progress/ with those params baked into the URL.
 ///
 /// The 2-file case still goes through `encode_compare` (no dialog) so
-/// the historical side-by-side behavior is byte-for-byte unchanged.
+/// the historical side-by-side behavior is unchanged.
 #[tauri::command]
 pub fn encode_compare_grid(
-    app: tauri::AppHandle,
+    window: WebviewWindow,
     files: Vec<String>,
     cols: u32,
     layout: String,
@@ -1026,58 +866,15 @@ pub fn encode_compare_grid(
         return Err("Compare grid needs at least two files".into());
     }
     let cols = cols.max(1).min(files.len() as u32);
-    let layout_enum = match layout.as_str() {
+    let layout = match layout.as_str() {
         "mosaic" => ffmpeg::GridLayout::Mosaic,
         _ => ffmpeg::GridLayout::Grid,
     };
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-    let mut paths: Vec<std::path::PathBuf> =
-        files.iter().map(std::path::PathBuf::from).collect();
-    // Sort by filename — see encode_compare for rationale. Order
-    // matters MORE in the grid because the cells fill row-by-row
-    // left-to-right, so any ambiguity in input order shows up as
-    // "this clip isn't where I expected" in the output grid.
-    paths.sort_by_key(|p| {
-        p.file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
-    });
-
-    std::thread::spawn(move || {
-        let app_cl = app.clone();
-        let result = ffmpeg::encode_compare_grid_files(
-            &ffmpeg_path,
-            &paths,
-            cols,
-            layout_enum,
-            &settings,
-            move |ev: ProgressEvent| {
-                let _ = app_cl.emit("encode-progress", ev);
-            },
-        );
-        if let Err(e) = result {
-            let first_display = paths
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let _ = app.emit(
-                "encode-progress",
-                ProgressEvent {
-                    file_index: 1,
-                    total_files: 1,
-                    input: first_display,
-                    stage: "error".into(),
-                    percent: None,
-                    message: Some(e.to_string()),
-                },
-            );
-        }
-        let _ = app.emit("encode-finished", 1usize);
-    });
-
-    Ok(())
+    spawn_single_output(&window, files, move |ffmpeg_path, paths, settings, report| {
+        ffmpeg::encode_compare_grid_files(ffmpeg_path, paths, cols, layout, settings, |ev| {
+            report.progress(ev)
+        })
+    })
 }
 
 /// Overlay tool: per-file encode that burns corner text (filename /
@@ -1085,124 +882,81 @@ pub fn encode_compare_grid(
 /// Goes through the regular `encode_file` path with a derived preset
 /// whose `overlay` field carries the resolved config.
 #[tauri::command]
-pub fn encode_overlay(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-) -> Result<(), String> {
+pub fn encode_overlay(window: WebviewWindow, files: Vec<String>) -> Result<(), String> {
     if files.is_empty() {
         return Err("Overlay needs at least one file".into());
     }
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-    let ot = settings.tools.overlay.clone();
-
-    let tools = settings.tools.clone();
-    let raw_paths: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
-    let collapsed = if tools.sequence.enabled {
-        sequence::dedupe_sequence_frames(&raw_paths, tools.sequence.min_digits)
-    } else {
-        raw_paths
-    };
-
-    std::thread::spawn(move || {
-    // Built INSIDE the worker thread: `derive_overlay_preset` probes
-    // each clip with ffprobe and `sequence::detect` walks the directory.
-    // A plain (non-async) Tauri command runs on the main thread in Tauri
-    // v2, so doing this before the spawn froze every window for the
-    // whole selection before the first progress event landed.
-    let mut cache = sequence::DirCache::new();
-    let jobs: Vec<(EncodeInput, Preset)> = collapsed
-        .into_iter()
-        .map(|p| {
-            let stem = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let cfg = OverlayConfig {
-                top_left: ot.top_left.to_kind(),
-                top_right: ot.top_right.to_kind(),
-                bottom_left: ot.bottom_left.to_kind(),
-                bottom_right: ot.bottom_right.to_kind(),
-                custom_text: ot.custom_text.clone(),
-                custom_text_2: ot.custom_text_2.clone(),
-                filename: stem,
-                opacity: (ot.opacity.min(100) as f32) / 100.0,
-                color: ot.color.clone(),
-                border: ot.border,
-                metadata: ot.metadata,
-                font_scale: (ot.metadata_font_scale.clamp(30, 400) as f32) / 100.0,
-                guides: GuidesConfig {
-                    show_16_9: ot.guides && ot.show_16_9,
-                    show_9_16: ot.guides && ot.show_9_16,
-                    show_4_5: ot.guides && ot.show_4_5,
-                    color_16_9: ot.color_16_9.clone(),
-                    color_9_16: ot.color_9_16.clone(),
-                    color_4_5: ot.color_4_5.clone(),
-                    opacity: (ot.guides_opacity.min(100) as f32) / 100.0,
-                },
-                // Watermark fields. derive_overlay_preset checks the
-                // path exists on disk and probes the clip's dimensions
-                // to bake into the filter; if any check fails the
-                // resulting Preset.watermark stays None and the
-                // overlay encode skips the watermark step silently.
-                watermark_enabled: ot.watermark_enabled,
-                watermark_path: ot.watermark_path.clone(),
-                watermark_opacity: (ot.watermark_opacity.min(100) as f32) / 100.0,
-            };
-            let preset = ffmpeg::derive_overlay_preset(&ffmpeg_path, &p, cfg);
-            let input = if tools.sequence.enabled {
-                match sequence::detect_cached(&p, tools.sequence.min_digits, &mut cache) {
-                    Some(info) => EncodeInput::Sequence {
-                        info,
-                        fps: preset
-                            .fps
-                            .map(|f| f as f32)
-                            .unwrap_or(tools.sequence.default_fps),
-                    },
-                    None => EncodeInput::File(p),
-                }
-            } else {
-                EncodeInput::File(p)
-            };
-            (input, preset)
+    let (settings, ffmpeg_path) = encode_env()?;
+    let tool = settings.tools.overlay.clone();
+    // Say so instead of delivering a clip without the watermark that was
+    // asked for. An empty path is different: nothing has been picked yet.
+    let watermark = tool.watermark_path.trim();
+    if tool.watermark_enabled && !watermark.is_empty() && !Path::new(watermark).is_file() {
+        return Err(format!(
+            "The watermark file is missing: {watermark}. Pick it again under Tools → Overlay, or turn the watermark off."
+        ));
+    }
+    spawn_job(&window, move |report| {
+        encode_batch(report, &ffmpeg_path, &settings, to_paths(files), |p| {
+            let preset = ffmpeg::derive_overlay_preset(&ffmpeg_path, &p, overlay_config(&tool, &p));
+            (EncodeInput::File(p), preset)
         })
-        .collect();
-    let total = jobs.len();
-
-        for (i, (input, preset)) in jobs.iter().enumerate() {
-            let duration = input.duration_hint(&ffmpeg_path);
-            let app_cl = app.clone();
-            let result = ffmpeg::encode_file(
-                &ffmpeg_path,
-                input,
-                preset,
-                &settings,
-                duration,
-                i + 1,
-                total,
-                move |ev: ProgressEvent| {
-                    let _ = app_cl.emit("encode-progress", ev);
-                },
-            );
-            if let Err(e) = result {
-                let _ = app.emit(
-                    "encode-progress",
-                    ProgressEvent {
-                        file_index: i + 1,
-                        total_files: total,
-                        input: input.display(),
-                        stage: "error".into(),
-                        percent: None,
-                        message: Some(e.to_string()),
-                    },
-                );
-            }
-        }
-        let _ = app.emit("encode-finished", total);
     });
+    Ok(())
+}
 
+/// Resolve the Overlay tool's settings against one input file.
+fn overlay_config(ot: &OverlayTool, input: &Path) -> OverlayConfig {
+    let percent = |v: u32| (v.min(100) as f32) / 100.0;
+    OverlayConfig {
+        top_left: ot.top_left.to_kind(),
+        top_right: ot.top_right.to_kind(),
+        bottom_left: ot.bottom_left.to_kind(),
+        bottom_right: ot.bottom_right.to_kind(),
+        custom_text: ot.custom_text.clone(),
+        custom_text_2: ot.custom_text_2.clone(),
+        filename: input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string(),
+        opacity: percent(ot.opacity),
+        color: ot.color.clone(),
+        border: ot.border,
+        metadata: ot.metadata,
+        font_scale: (ot.metadata_font_scale.clamp(30, 400) as f32) / 100.0,
+        guides: GuidesConfig {
+            show_16_9: ot.guides && ot.show_16_9,
+            show_9_16: ot.guides && ot.show_9_16,
+            show_4_5: ot.guides && ot.show_4_5,
+            color_16_9: ot.color_16_9.clone(),
+            color_9_16: ot.color_9_16.clone(),
+            color_4_5: ot.color_4_5.clone(),
+            opacity: percent(ot.guides_opacity),
+        },
+        watermark_enabled: ot.watermark_enabled,
+        watermark_path: ot.watermark_path.clone(),
+        watermark_opacity: percent(ot.watermark_opacity),
+    }
+}
+
+/// Tools whose encoder walks the selection itself and reports each file's
+/// own outcome. `body` only fails when the whole run can't start, which
+/// is shown against the first file so the UI doesn't sit on "Preparing…".
+fn spawn_file_loop(
+    window: &WebviewWindow,
+    files: Vec<String>,
+    body: impl FnOnce(&Path, &[PathBuf], &Settings, &Report) -> anyhow::Result<()> + Send + 'static,
+) -> Result<(), String> {
+    let (settings, ffmpeg_path) = encode_env()?;
+    let paths = to_paths(files);
+    spawn_job(window, move |report| {
+        if let Err(e) = body(&ffmpeg_path, &paths, &settings, report) {
+            let first = paths.first().map(|p| p.display().to_string());
+            report.error(1, paths.len(), first.unwrap_or_default(), e);
+        }
+        paths.len()
+    });
     Ok(())
 }
 
@@ -1211,104 +965,30 @@ pub fn encode_overlay(
 /// `settings.tools.invert.clamp` so the right-click flow doesn't need
 /// to ferry it through the CLI / IPC layer.
 #[tauri::command]
-pub fn encode_invert(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-) -> Result<(), String> {
+pub fn encode_invert(window: WebviewWindow, files: Vec<String>) -> Result<(), String> {
     if files.is_empty() {
         return Err("Invert needs at least one file".into());
     }
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-    let clamp = settings.tools.invert.clamp;
-    let paths_in: Vec<std::path::PathBuf> =
-        files.iter().map(std::path::PathBuf::from).collect();
-    let total = paths_in.len();
-
-    std::thread::spawn(move || {
-        let app_cl = app.clone();
-        let result = ffmpeg::encode_invert_files(
-            &ffmpeg_path,
-            &paths_in,
-            clamp,
-            &settings,
-            move |ev: ProgressEvent| {
-                let _ = app_cl.emit("encode-progress", ev);
-            },
-        );
-        if let Err(e) = result {
-            let first_display = paths_in
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let _ = app.emit(
-                "encode-progress",
-                ProgressEvent {
-                    file_index: 1,
-                    total_files: total,
-                    input: first_display,
-                    stage: "error".into(),
-                    percent: None,
-                    message: Some(e.to_string()),
-                },
-            );
-        }
-        let _ = app.emit("encode-finished", total);
-    });
-    Ok(())
+    spawn_file_loop(&window, files, |ffmpeg_path, paths, settings, report| {
+        let clamp = settings.tools.invert.clamp;
+        ffmpeg::encode_invert_files(ffmpeg_path, paths, clamp, settings, |ev| report.progress(ev))
+    })
 }
 
 /// Make-Square tool: pad shorter edge of each image to match the
 /// longer one. Image-only. Fill mode (transparent vs. edge-color)
 /// comes from `settings.tools.make_square.fill_mode`.
 #[tauri::command]
-pub fn encode_make_square(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-) -> Result<(), String> {
+pub fn encode_make_square(window: WebviewWindow, files: Vec<String>) -> Result<(), String> {
     if files.is_empty() {
         return Err("Make Square needs at least one file".into());
     }
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-    let fill_mode = settings.tools.make_square.fill_mode.clone();
-    let paths_in: Vec<std::path::PathBuf> =
-        files.iter().map(std::path::PathBuf::from).collect();
-    let total = paths_in.len();
-
-    std::thread::spawn(move || {
-        let app_cl = app.clone();
-        let result = ffmpeg::encode_make_square_files(
-            &ffmpeg_path,
-            &paths_in,
-            fill_mode,
-            &settings,
-            move |ev: ProgressEvent| {
-                let _ = app_cl.emit("encode-progress", ev);
-            },
-        );
-        if let Err(e) = result {
-            let first_display = paths_in
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let _ = app.emit(
-                "encode-progress",
-                ProgressEvent {
-                    file_index: 1,
-                    total_files: total,
-                    input: first_display,
-                    stage: "error".into(),
-                    percent: None,
-                    message: Some(e.to_string()),
-                },
-            );
-        }
-        let _ = app.emit("encode-finished", total);
-    });
-    Ok(())
+    spawn_file_loop(&window, files, |ffmpeg_path, paths, settings, report| {
+        let fill = settings.tools.make_square.fill_mode.clone();
+        ffmpeg::encode_make_square_files(ffmpeg_path, paths, fill, settings, |ev| {
+            report.progress(ev)
+        })
+    })
 }
 
 /// Modify tool: per-file rectangular crop + optional flip /
@@ -1321,7 +1001,7 @@ pub fn encode_make_square(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn encode_modify(
-    app: tauri::AppHandle,
+    window: WebviewWindow,
     files: Vec<String>,
     crop_x: u32,
     crop_y: u32,
@@ -1399,86 +1079,22 @@ pub fn encode_modify(
             "Nothing to modify — pick at least one transform (crop / rotate / flip / reverse / trim / speed / remove audio).".into(),
         );
     }
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-    let paths_in: Vec<std::path::PathBuf> =
-        files.iter().map(std::path::PathBuf::from).collect();
-    let total = paths_in.len();
-
-    std::thread::spawn(move || {
-        let app_cl = app.clone();
-        let result = ffmpeg::encode_modify_files(
-            &ffmpeg_path,
-            &paths_in,
-            ffmpeg::ModifySpec {
-                crop_rect,
-                flip_h,
-                flip_v,
-                reverse,
-                rotate,
-                remove_audio,
-                trim_start_sec: trim_start_opt,
-                trim_end_sec: trim_end_opt,
-                speed,
-                interp,
-                overwrite,
-            },
-            &settings,
-            move |ev: ProgressEvent| {
-                let _ = app_cl.emit("encode-progress", ev);
-            },
-        );
-        if let Err(e) = result {
-            let first_display = paths_in
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let _ = app.emit(
-                "encode-progress",
-                ProgressEvent {
-                    file_index: 1,
-                    total_files: total,
-                    input: first_display,
-                    stage: "error".into(),
-                    percent: None,
-                    message: Some(e.to_string()),
-                },
-            );
-        }
-        let _ = app.emit("encode-finished", total);
-    });
-    Ok(())
-}
-
-/// Stash files in app state ahead of the Modify dialog navigating
-/// to /progress/. Mirrors `prepare_trim_encode` — no second window
-/// is opened; the dialog reuses its own webview to dodge the
-/// Windows WebView2 blank-second-window bug.
-#[tauri::command]
-pub fn prepare_modify_encode(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-) -> Result<(), String> {
-    app.manage_pending_files(files);
-    app.manage_pending_preset(None);
-    app.manage_pending_custom_preset(None);
-    Ok(())
-}
-
-/// Stash files for the Compare-grid dialog ahead of its progress-page
-/// navigation. Same contract as `prepare_modify_encode`: store the
-/// file list in app state so `get_pending_files` from the progress
-/// route can read it after the dialog's `goto("/progress/?…")` call.
-#[tauri::command]
-pub fn prepare_compare_grid_encode(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-) -> Result<(), String> {
-    app.manage_pending_files(files);
-    app.manage_pending_preset(None);
-    app.manage_pending_custom_preset(None);
-    Ok(())
+    let spec = ffmpeg::ModifySpec {
+        crop_rect,
+        flip_h,
+        flip_v,
+        reverse,
+        rotate,
+        remove_audio,
+        trim_start_sec: trim_start_opt,
+        trim_end_sec: trim_end_opt,
+        speed,
+        interp,
+        overwrite,
+    };
+    spawn_file_loop(&window, files, move |ffmpeg_path, paths, settings, report| {
+        ffmpeg::encode_modify_files(ffmpeg_path, paths, spec, settings, |ev| report.progress(ev))
+    })
 }
 
 /// Probe (width, height) of a single file. Used by the Crop dialog
@@ -1487,16 +1103,8 @@ pub fn prepare_compare_grid_encode(
 /// an unsupported-input error.
 #[tauri::command]
 pub fn probe_dimensions(path: String) -> Result<Option<(u32, u32)>, String> {
-    // Deliberately NOT `reset_cancel()`. The cancel flag is process-global
-    // and exists to be cleared when a NEW job starts; a read-only probe is
-    // not a job. Clearing it here meant a probe firing after the user hit ✕
-    // — the Crop dialog probes on open and on every scrub — silently
-    // resurrected the encode they had just cancelled. This command runs
-    // ffprobe directly and never consults the flag, so it has nothing to
-    // gain from resetting it.
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-    Ok(ffmpeg::probe_dimensions(&ffmpeg_path, std::path::Path::new(&path)))
+    let (_, ffmpeg_path) = encode_env()?;
+    Ok(ffmpeg::probe_dimensions(&ffmpeg_path, Path::new(&path)))
 }
 
 /// Extract a preview frame at `time_seconds` to a JPEG in the app's
@@ -1504,39 +1112,19 @@ pub fn probe_dimensions(path: String) -> Result<Option<(u32, u32)>, String> {
 /// `<video>` element fails to decode the source natively (ProRes,
 /// DNxHD, weird MKVs) — falls back to displaying the still.
 ///
-/// Cleanup: the temp file gets a per-process-id-and-nonce name and
-/// lives in `%LOCALAPPDATA%\Offspring\tmp\`. The OS reaps the dir on
-/// reboot via standard temp-cleanup; we don't bother tracking
-/// individual files because they're tiny and short-lived.
+/// The dialog keeps showing the file after this returns, so it can't be
+/// deleted here; `paths::clean_tmp_dir` sweeps old ones up at launch.
 #[tauri::command]
-pub fn extract_preview_frame(
-    path: String,
-    time_seconds: f64,
-) -> Result<String, String> {
-    // Not `reset_cancel()` — see `probe_dimensions`. This runs a plain
-    // `cmd.status()` that never reads the cancel flag, so resetting it
-    // could only ever clobber a cancel meant for a running encode.
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-
+pub fn extract_preview_frame(path: String, time_seconds: f64) -> Result<String, String> {
+    let (_, ffmpeg_path) = encode_env()?;
     let tmp_dir = paths::tmp_dir().map_err(|e| e.to_string())?;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let out = tmp_dir.join(format!(
-        "preview-{}-{nonce}.jpg",
-        std::process::id()
-    ));
-
-    ffmpeg::extract_preview_frame(
-        &ffmpeg_path,
-        std::path::Path::new(&path),
-        time_seconds,
-        &out,
-    )
-    .map_err(|e| e.to_string())?;
-
+    let out = tmp_dir.join(format!("preview-{}-{nonce}.jpg", std::process::id()));
+    ffmpeg::extract_preview_frame(&ffmpeg_path, Path::new(&path), time_seconds, &out)
+        .map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
 }
 
@@ -1550,7 +1138,7 @@ pub fn extract_preview_frame(
 /// inputs, is trimmed in sync at frame-derived second boundaries.
 #[tauri::command]
 pub fn encode_trim(
-    app: tauri::AppHandle,
+    window: WebviewWindow,
     files: Vec<String>,
     start_frames: u32,
     end_frames: u32,
@@ -1571,50 +1159,17 @@ pub fn encode_trim(
     if start_frames == 0 && end_frames == 0 && remove_range.is_none() {
         return Err("Nothing to trim — set start/end frames or a middle range.".into());
     }
-    ffmpeg::reset_cancel();
-    let settings = presets::load_settings().unwrap_or_default();
-    let ffmpeg_path = ffmpeg::resolve_ffmpeg(&settings).map_err(|e| e.to_string())?;
-    let paths_in: Vec<std::path::PathBuf> =
-        files.iter().map(std::path::PathBuf::from).collect();
-    let total = paths_in.len();
-
-    std::thread::spawn(move || {
-        let app_cl = app.clone();
-        let result = ffmpeg::encode_trim_files(
-            &ffmpeg_path,
-            &paths_in,
+    spawn_file_loop(&window, files, move |ffmpeg_path, paths, settings, report| {
+        ffmpeg::encode_trim_files(
+            ffmpeg_path,
+            paths,
             start_frames,
             end_frames,
             remove_range,
-            &settings,
-            move |ev: ProgressEvent| {
-                let _ = app_cl.emit("encode-progress", ev);
-            },
-        );
-        if let Err(e) = result {
-            // Top-level failure (couldn't even start) — surface as a
-            // single error event keyed to the first file so the UI
-            // doesn't sit on "Preparing…" forever.
-            let first_display = paths_in
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let _ = app.emit(
-                "encode-progress",
-                ProgressEvent {
-                    file_index: 1,
-                    total_files: total,
-                    input: first_display,
-                    stage: "error".into(),
-                    percent: None,
-                    message: Some(e.to_string()),
-                },
-            );
-        }
-        let _ = app.emit("encode-finished", total);
-    });
-
-    Ok(())
+            settings,
+            |ev| report.progress(ev),
+        )
+    })
 }
 
 /// Compute a logical (x, y) that centers a `w × h` window on the cursor,
@@ -1684,29 +1239,42 @@ fn position_near_cursor(app: &tauri::AppHandle, w: f64, h: f64) -> Option<(f64, 
     Some((lx, ly))
 }
 
-/// Tear down any existing window with `label` so a fresh one can be
-/// built against it.
+/// Start building the window for `job` and hand the job to it.
 ///
-/// Tauri window labels are unique, and `WebviewWindowBuilder::build()`
-/// fails with `WebviewLabelAlreadyExists` when one is taken. Every
-/// transient window here — progress, custom, modify, trim, pick — uses
-/// a fixed label, so a second right-click that arrived while the
-/// previous window was still on screen hit that error, the `?`
-/// propagated, and the user's second job vanished without a message.
-///
-/// These windows each belong to one invocation, so reusing the old one
-/// would show the wrong job; replacing it is the behaviour that matches
-/// what the user just asked for. (`main` is different — it's a
-/// singleton, and `open_main_window` correctly re-focuses it instead.)
-fn replace_existing_window(app: &tauri::AppHandle, label: &str) {
-    if let Some(existing) = app.get_webview_window(label) {
-        // `destroy` rather than `close`: close is a request the page can
-        // intercept, and we need the label freed before the next line.
-        let _ = existing.destroy();
+/// Every job gets a window — and a label — of its own. Labels must be
+/// unique, and these windows used to share one per kind with the previous
+/// holder destroyed first. But `destroy()` only queues the teardown, so
+/// the label was still taken when `build()` ran a line later: starting a
+/// second job closed the first one's window, opened nothing in its place,
+/// and (being the last window) took the whole app down with it.
+fn job_window<'a>(
+    app: &'a tauri::AppHandle,
+    kind: &str,
+    job: PendingJob,
+) -> WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let label = format!("{kind}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    // Before the webview exists, so it can't ask for the job too early.
+    app.state::<PendingState>().assign(&label, job);
+    WebviewWindowBuilder::new(app, label, WebviewUrl::App(format!("{kind}/").into()))
+}
+
+/// Open whichever window `job` starts in: a dialog for the tools that
+/// need parameters, the progress toast for everything else.
+pub fn open_window_for(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
+    match job.action {
+        Action::Modify => open_modify_window(app, job),
+        Action::Trim => open_trim_window(app, job),
+        Action::Custom => open_custom_window(app, job),
+        Action::Pick => open_pick_window(app, job),
+        // Compare: 2 files stack side by side with nothing to ask; 3+
+        // open the dialog for column count and Grid/Mosaic layout.
+        Action::Compare if job.files.len() >= 3 => open_compare_grid_window(app, job),
+        _ => open_progress_window(app, job),
     }
 }
 
-pub fn open_progress_window(app: &tauri::AppHandle) -> anyhow::Result<()> {
+fn open_progress_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     let (pw, ph) = (380.0, 140.0);
     // Trailing slash is important: svelte.config uses
     // `trailingSlash: 'always'` so each route is prerendered to
@@ -1729,8 +1297,7 @@ pub fn open_progress_window(app: &tauri::AppHandle) -> anyhow::Result<()> {
     // Cost: a brief blank window before the webview paints. Tradeoff
     // is acceptable; an invisible "encoding now" window is the worst
     // possible UX.
-    replace_existing_window(app, "progress");
-    let mut b = WebviewWindowBuilder::new(app, "progress", WebviewUrl::App("progress/".into()))
+    let mut b = job_window(app, "progress", job)
         .title("Offspring — Encoding")
         .inner_size(pw, ph)
         .resizable(false)
@@ -1745,10 +1312,9 @@ pub fn open_progress_window(app: &tauri::AppHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn open_custom_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::Result<()> {
+fn open_custom_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     let (pw, ph) = (500.0, 520.0);
-    replace_existing_window(app, "custom");
-    let mut b = WebviewWindowBuilder::new(app, "custom", WebviewUrl::App("custom/".into()))
+    let mut b = job_window(app, "custom", job)
         .title("Offspring — Custom")
         .inner_size(pw, ph)
         .min_inner_size(460.0, 440.0)
@@ -1759,11 +1325,7 @@ pub fn open_custom_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow:
     if let Some((x, y)) = position_near_cursor(app, pw, ph) {
         b = b.position(x, y);
     }
-    let w = b.build()?;
-    // Files are read by the frontend via a Tauri command.
-    // Stash them in app state.
-    app.manage_pending_files(files);
-    let _ = w; // suppress unused
+    b.build()?;
     Ok(())
 }
 
@@ -1788,15 +1350,14 @@ pub fn open_custom_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow:
 /// window is built invisible so the Svelte route mounts before the
 /// OS window appears (avoids a blank-frame flash); the frontend
 /// reveals it after first paint.
-pub fn open_modify_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::Result<()> {
+fn open_modify_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     let (pw, ph) = (920.0, 760.0);
     // visible(true): see comment on open_progress_window — when this
     // is opened from the macOS Services picker, the picker closes
     // itself the moment we return, and a deferred show() from the
     // frontend can no longer activate the app once the picker is
     // gone. Building visible avoids the race entirely.
-    replace_existing_window(app, "modify");
-    let mut b = WebviewWindowBuilder::new(app, "modify", WebviewUrl::App("modify/".into()))
+    let mut b = job_window(app, "modify", job)
         .title("Offspring — Modify")
         .inner_size(pw, ph)
         .min_inner_size(640.0, 520.0)
@@ -1807,33 +1368,13 @@ pub fn open_modify_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow:
         b = b.position(x, y);
     }
     let w = b.build()?;
-    app.manage_pending_files(files);
     let _ = w.unminimize();
     let _ = w.set_focus();
     Ok(())
 }
 
-/// Reset every dispatch-routing flag on `PendingState` to its
-/// neutral value. The progress route inspects these flags on mount
-/// to decide which encoder to call (`isMerge`, `isInvert`, etc.) in
-/// a cascading if/else; if any flag is left over from a previous run
-/// it would silently route the next run through the wrong encoder.
-/// Call this at the start of every preset/tool dispatch so the only
-/// state the route sees is the one we intend.
-fn clear_pending_routing(app: &tauri::AppHandle) {
-    app.manage_pending_preset(None);
-    app.manage_pending_custom_preset(None);
-    app.manage_pending_merge(false);
-    app.manage_pending_grayscale(false);
-    app.manage_pending_compare(false);
-    app.manage_pending_overlay(false);
-    app.manage_pending_invert(false);
-    app.manage_pending_make_square(false);
-}
-
-/// Picker / tray → run a preset on the supplied files. Sets up
-/// pending state and opens the progress window; the route's
-/// `onMount` reads `pending_preset_id`, looks up the preset, and
+/// Picker → run a preset on the supplied files. Opens the progress
+/// window; the route's `onMount` reads the job, looks up the preset, and
 /// calls `encode(files, preset)`. We do NOT call `encode` here —
 /// doing so used to cause double-dispatch (once from this fn, once
 /// from the route) where the encoder ran twice in parallel: one
@@ -1849,95 +1390,35 @@ pub fn pick_run_preset(
     // instead of silently opening an empty progress window if the
     // preset list has drifted (e.g. user just deleted the preset).
     let presets = presets::load_presets().map_err(|e| e.to_string())?;
-    let _preset = presets
-        .into_iter()
-        .find(|p| p.id == preset_id)
-        .ok_or_else(|| format!("preset '{preset_id}' not found"))?;
-
-    clear_pending_routing(&app);
-    app.manage_pending_files(files);
-    app.manage_pending_preset(Some(preset_id));
-    open_progress_window(&app).map_err(|e| e.to_string())
+    if !presets.iter().any(|p| p.id == preset_id) {
+        return Err(format!("preset '{preset_id}' not found"));
+    }
+    open_window_for(&app, PendingJob::new(Action::Preset(preset_id), files))
+        .map_err(|e| e.to_string())
 }
 
-/// Picker / tray → run a tool on the supplied files. Each tool is
-/// either:
-///   * **dialog-driven**  — opens a parameter-collecting window
-///     (Modify, Trim) which itself drives the in-place navigation
-///     to /progress/ and calls the encoder; or
-///   * **direct-encode**  — sets the matching pending-tool flag and
-///     opens the progress window. The route reads the flag on mount
-///     and dispatches to `api.encode_<tool>(files)`. Same pattern
-///     the Windows CLI dispatch uses; do NOT call the encoder here
-///     or it'll race with the route's call.
-///   * **context-dependent** — Compare picks dialog vs direct based
-///     on file count: 2 files = side-by-side encode; 3+ = grid
-///     dialog so the user can choose column count + layout.
-///
-/// Mirrors the surface area of the Windows context_menu.rs entries
-/// so the macOS Services picker + menu bar tray expose every tool
-/// the Windows shell-extension already does.
+/// Picker → run a tool on the supplied files, through the same routing a
+/// Windows right-click takes. The names mirror the Windows context_menu.rs
+/// entries so the macOS Services picker offers every tool the Windows
+/// shell-extension does.
 #[tauri::command]
 pub fn pick_run_tool(
     app: tauri::AppHandle,
     files: Vec<String>,
     tool: String,
 ) -> Result<(), String> {
-    // Direct-encode helper: clear stale routing, set the named tool
-    // flag, open the progress window. The route reads pending state
-    // on mount and dispatches to the matching `api.encode_<tool>`.
-    let direct = |app: &tauri::AppHandle,
-                  files: Vec<String>,
-                  set_flag: fn(&tauri::AppHandle)|
-     -> Result<(), String> {
-        clear_pending_routing(app);
-        app.manage_pending_files(files);
-        set_flag(app);
-        open_progress_window(app).map_err(|e| e.to_string())
+    let action = match tool.as_str() {
+        "modify" => Action::Modify,
+        "trim" => Action::Trim,
+        "compare" => Action::Compare,
+        "grayscale" => Action::Grayscale,
+        "overlay" => Action::Overlay,
+        "merge" => Action::Merge,
+        "invert" => Action::Invert,
+        "make_square" => Action::MakeSquare,
+        other => return Err(format!("unknown tool: {other}")),
     };
-
-    match tool.as_str() {
-        // Dialog-driven — the window handles its own state setup and its
-        // own navigation to /progress/, so we don't SET a routing flag
-        // here. We do have to CLEAR the stale ones though: these flags
-        // are process-global and outlive the job that set them, so a
-        // previous "Greyscale" run left `pending_grayscale` true and the
-        // progress route could pick that up ahead of the Modify job the
-        // user actually asked for. (The route now resolves its explicit
-        // `?mode=` first as well — belt and braces, since either alone
-        // would have prevented running the wrong tool on someone's files.)
-        "modify" => {
-            clear_pending_routing(&app);
-            open_modify_window(&app, files).map_err(|e| e.to_string())
-        }
-        "trim" => {
-            clear_pending_routing(&app);
-            open_trim_window(&app, files).map_err(|e| e.to_string())
-        }
-
-        // Compare: 2 = direct side-by-side; 3+ = grid dialog so the
-        // user can choose cols + Grid/Mosaic layout. Mirrors the CLI
-        // dispatch in lib.rs::open_window_for_pending.
-        "compare" => {
-            if files.len() == 2 {
-                direct(&app, files, |a| a.manage_pending_compare(true))
-            } else {
-                // Dialog-driven branch — same stale-flag clearing as the
-                // Modify/Trim arms above.
-                clear_pending_routing(&app);
-                open_compare_grid_window(&app, files).map_err(|e| e.to_string())
-            }
-        }
-
-        // Direct-encode tools
-        "grayscale" => direct(&app, files, |a| a.manage_pending_grayscale(true)),
-        "overlay" => direct(&app, files, |a| a.manage_pending_overlay(true)),
-        "merge" => direct(&app, files, |a| a.manage_pending_merge(true)),
-        "invert" => direct(&app, files, |a| a.manage_pending_invert(true)),
-        "make_square" => direct(&app, files, |a| a.manage_pending_make_square(true)),
-
-        other => Err(format!("unknown tool: {other}")),
-    }
+    open_window_for(&app, PendingJob::new(action, files)).map_err(|e| e.to_string())
 }
 
 /// macOS Services picker. Opens a small window listing every enabled
@@ -1950,7 +1431,7 @@ pub fn pick_run_tool(
 /// pending-files handoff pattern. We hide-on-build so the OS window
 /// doesn't flash with a blank frame; the frontend reveals it after
 /// first paint.
-pub fn open_pick_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::Result<()> {
+fn open_pick_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     // Two-column layout (Presets | Tools) wants more horizontal room
     // than the original single-column 520. 760 fits comfortably with
     // 8 tools on the right and a healthy preset list on the left
@@ -1958,8 +1439,7 @@ pub fn open_pick_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::R
     // the default preset count fits without triggering a per-column
     // scrollbar; columns still scroll independently when overflowed.
     let (pw, ph) = (760.0, 620.0);
-    replace_existing_window(app, "pick");
-    let mut b = WebviewWindowBuilder::new(app, "pick", WebviewUrl::App("pick/".into()))
+    let mut b = job_window(app, "pick", job)
         .title("Offspring")
         .inner_size(pw, ph)
         .min_inner_size(620.0, 360.0)
@@ -1970,7 +1450,6 @@ pub fn open_pick_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::R
         b = b.position(x, y);
     }
     let w = b.build()?;
-    app.manage_pending_files(files);
     let _ = w.unminimize();
     let _ = w.set_always_on_top(true);
     let _ = w.set_focus();
@@ -1978,13 +1457,12 @@ pub fn open_pick_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::R
     Ok(())
 }
 
-pub fn open_trim_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::Result<()> {
+fn open_trim_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     let (pw, ph) = (440.0, 420.0);
     // visible(true): see comment on open_progress_window for why we
     // can't rely on a frontend-deferred show() in the Services-picker
     // flow.
-    replace_existing_window(app, "trim");
-    let mut b = WebviewWindowBuilder::new(app, "trim", WebviewUrl::App("trim/".into()))
+    let mut b = job_window(app, "trim", job)
         .title("Offspring — Trim")
         .inner_size(pw, ph)
         .min_inner_size(380.0, 320.0)
@@ -1995,28 +1473,23 @@ pub fn open_trim_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::R
         b = b.position(x, y);
     }
     let w = b.build()?;
-    app.manage_pending_files(files);
     let _ = w.set_focus();
     Ok(())
 }
 
-/// Compare-grid dialog window. Opened by `merge_pending` when the user
-/// invokes Compare on 3+ files (the 2-file case skips the dialog and
-/// goes straight to progress — see `open_window_for_pending`). Lives
+/// Compare-grid dialog window. Opened when the user invokes Compare on
+/// 3+ files (the 2-file case skips the dialog and goes straight to
+/// progress — see `open_window_for`). Lives
 /// at /compare-grid/ in the SPA; the user picks `cols` + `layout`
 /// there, the dialog calls `prepare_compare_grid_encode` to stash the
 /// files in app state, then navigates this same webview to /progress/
 /// with the params baked into the URL.
-pub fn open_compare_grid_window(app: &tauri::AppHandle, files: Vec<String>) -> anyhow::Result<()> {
+fn open_compare_grid_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     let (pw, ph) = (440.0, 400.0);
     // visible(true): see comment on open_progress_window for why we
     // can't rely on a frontend-deferred show() in the Services-picker
     // flow.
-    let mut b = WebviewWindowBuilder::new(
-        app,
-        "compare-grid",
-        WebviewUrl::App("compare-grid/".into()),
-    )
+    let mut b = job_window(app, "compare-grid", job)
         .title("Offspring — Compare Grid")
         .inner_size(pw, ph)
         .min_inner_size(380.0, 280.0)
@@ -2027,7 +1500,6 @@ pub fn open_compare_grid_window(app: &tauri::AppHandle, files: Vec<String>) -> a
         b = b.position(x, y);
     }
     let w = b.build()?;
-    app.manage_pending_files(files);
     let _ = w.set_focus();
     Ok(())
 }
@@ -2104,207 +1576,55 @@ pub fn open_main_window(app: &tauri::AppHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
-// App state for pending CLI inputs
-#[derive(Default)]
-pub struct PendingState {
-    pub files: std::sync::Mutex<Vec<String>>,
-    pub preset_id: std::sync::Mutex<Option<String>>,
-    pub custom_preset: std::sync::Mutex<Option<Preset>>,
-    /// True when the progress window should route to `encode_merge`
-    /// instead of `encode`. Set by the `Merge` CLI dispatch path.
-    pub merge: std::sync::Mutex<bool>,
-    /// True when the progress window should route to `encode_grayscale`
-    /// instead of `encode`. Set by the `Grayscale` CLI dispatch path.
-    pub grayscale: std::sync::Mutex<bool>,
-    /// True when the progress window should route to `encode_compare`.
-    pub compare: std::sync::Mutex<bool>,
-    /// True when the progress window should route to `encode_overlay`.
-    pub overlay: std::sync::Mutex<bool>,
-    /// True when the user invoked `offspring trim <files>` and the
-    /// Trim mini-dialog should open. Distinct from a `trim` "is this
-    /// an active trim encode" flag — encoding is driven directly by
-    /// the dialog calling `encode_trim`, so we only need to remember
-    /// the dialog-routing decision in pending state.
-    pub trim_dialog: std::sync::Mutex<bool>,
-    /// True when the progress window should route to `encode_invert`.
-    pub invert: std::sync::Mutex<bool>,
-    /// True when the progress window should route to `encode_make_square`.
-    pub make_square: std::sync::Mutex<bool>,
-    /// True when the user invoked `offspring modify <files>` and
-    /// the Modify dialog should open. Mirrors `trim_dialog` — the
-    /// dialog reads pending files, lets the user pick transforms
-    /// (crop / flip / reverse / overwrite), then drives
-    /// `prepare_modify_encode` + navigates to /progress/ in-place.
-    pub modify_dialog: std::sync::Mutex<bool>,
+/// The job this window was opened for.
+#[tauri::command]
+pub fn get_pending_job(window: WebviewWindow) -> PendingJobInfo {
+    window
+        .state::<PendingState>()
+        .for_window(window.label())
+        .map(PendingJobInfo::from)
+        .unwrap_or_default()
 }
 
-pub trait AppHandleExt {
-    fn manage_pending_files(&self, files: Vec<String>);
-    fn manage_pending_preset(&self, preset_id: Option<String>);
-    fn manage_pending_custom_preset(&self, preset: Option<Preset>);
-    fn manage_pending_merge(&self, merge: bool);
-    fn manage_pending_grayscale(&self, grayscale: bool);
-    fn manage_pending_compare(&self, v: bool);
-    fn manage_pending_overlay(&self, v: bool);
-    fn manage_pending_trim_dialog(&self, v: bool);
-    fn manage_pending_invert(&self, v: bool);
-    fn manage_pending_make_square(&self, v: bool);
-    fn manage_pending_modify_dialog(&self, v: bool);
+/// Hand the Custom dialog's settings to the progress page it is about to
+/// turn into. Does NOT open a new window — the dialog reuses its own
+/// webview for the progress UI because opening a second webview in the
+/// same Tauri instance is unreliable on Windows WebView2 (blank second
+/// window).
+#[tauri::command]
+pub fn prepare_custom_encode(window: WebviewWindow, preset: Preset) {
+    window
+        .state::<PendingState>()
+        .update(window.label(), |job| job.custom_preset = Some(preset));
 }
 
-impl AppHandleExt for tauri::AppHandle {
-    fn manage_pending_files(&self, files: Vec<String>) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.files.lock().unwrap() = files;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Four numbered photos through an image preset are four conversions,
+    /// each of the file that was picked. The same selection through a
+    /// video preset is one clip.
+    #[test]
+    fn numbered_images_only_become_a_sequence_for_formats_with_a_timeline() {
+        let dir = std::env::temp_dir().join(format!("offspring-inputs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photos: Vec<PathBuf> = (1..=4).map(|n| dir.join(format!("IMG_{n:04}.jpg"))).collect();
+        for p in &photos {
+            std::fs::write(p, b"").unwrap();
         }
+        let tool = SequenceTool::default();
+        let mut preset = defaults::default_custom();
+
+        preset.format = Format::Image;
+        let inputs = resolve_inputs(photos[1..3].to_vec(), &preset, &tool);
+        let picked: Vec<String> = inputs.iter().map(|i| i.display()).collect();
+        assert_eq!(picked, [photos[1].display().to_string(), photos[2].display().to_string()]);
+
+        preset.format = Format::Mp4;
+        let inputs = resolve_inputs(photos.clone(), &preset, &tool);
+        assert!(matches!(&inputs[..], [EncodeInput::Sequence { info, .. }] if info.frame_count == 4));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
-    fn manage_pending_preset(&self, preset_id: Option<String>) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.preset_id.lock().unwrap() = preset_id;
-        }
-    }
-    fn manage_pending_custom_preset(&self, preset: Option<Preset>) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.custom_preset.lock().unwrap() = preset;
-        }
-    }
-    fn manage_pending_merge(&self, merge: bool) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.merge.lock().unwrap() = merge;
-        }
-    }
-    fn manage_pending_grayscale(&self, grayscale: bool) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.grayscale.lock().unwrap() = grayscale;
-        }
-    }
-    fn manage_pending_compare(&self, v: bool) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.compare.lock().unwrap() = v;
-        }
-    }
-    fn manage_pending_overlay(&self, v: bool) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.overlay.lock().unwrap() = v;
-        }
-    }
-    fn manage_pending_trim_dialog(&self, v: bool) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.trim_dialog.lock().unwrap() = v;
-        }
-    }
-    fn manage_pending_invert(&self, v: bool) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.invert.lock().unwrap() = v;
-        }
-    }
-    fn manage_pending_make_square(&self, v: bool) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.make_square.lock().unwrap() = v;
-        }
-    }
-    fn manage_pending_modify_dialog(&self, v: bool) {
-        if let Some(state) = self.try_state::<PendingState>() {
-            *state.modify_dialog.lock().unwrap() = v;
-        }
-    }
-}
-
-#[tauri::command]
-pub fn get_pending_modify_dialog(state: tauri::State<'_, PendingState>) -> bool {
-    *state.modify_dialog.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn get_pending_invert(state: tauri::State<'_, PendingState>) -> bool {
-    *state.invert.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn get_pending_make_square(state: tauri::State<'_, PendingState>) -> bool {
-    *state.make_square.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn get_pending_merge(state: tauri::State<'_, PendingState>) -> bool {
-    *state.merge.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn get_pending_grayscale(state: tauri::State<'_, PendingState>) -> bool {
-    *state.grayscale.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn get_pending_compare(state: tauri::State<'_, PendingState>) -> bool {
-    *state.compare.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn get_pending_overlay(state: tauri::State<'_, PendingState>) -> bool {
-    *state.overlay.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn get_pending_trim_dialog(state: tauri::State<'_, PendingState>) -> bool {
-    *state.trim_dialog.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn get_pending_files(state: tauri::State<'_, PendingState>) -> Vec<String> {
-    state.files.lock().unwrap().clone()
-}
-
-#[tauri::command]
-pub fn get_pending_preset_id(state: tauri::State<'_, PendingState>) -> Option<String> {
-    state.preset_id.lock().unwrap().clone()
-}
-
-#[tauri::command]
-pub fn get_pending_custom_preset(state: tauri::State<'_, PendingState>) -> Option<Preset> {
-    state.custom_preset.lock().unwrap().clone()
-}
-
-/// Stash files + custom preset in app state ahead of navigating the
-/// current webview to the progress route. Does NOT open a new window —
-/// the Custom dialog reuses its own webview for the progress UI because
-/// opening a second webview in the same Tauri instance is unreliable on
-/// Windows WebView2 (blank second window). Returns immediately.
-#[tauri::command]
-pub fn prepare_custom_encode(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-    preset: Preset,
-) -> Result<(), String> {
-    app.manage_pending_files(files);
-    app.manage_pending_preset(None);
-    app.manage_pending_custom_preset(Some(preset));
-    Ok(())
-}
-
-/// Stash files in app state ahead of the Trim dialog navigating its own
-/// webview to /progress/. Persists the user's chosen frame counts plus
-/// the optional middle-cut range to `trim_last.json` so the dialog
-/// reopens with them next time. Mirrors `prepare_custom_encode`'s "no
-/// second window" approach to dodge the Windows WebView2
-/// blank-second-window bug.
-#[tauri::command]
-pub fn prepare_trim_encode(
-    app: tauri::AppHandle,
-    files: Vec<String>,
-    start_frames: u32,
-    end_frames: u32,
-    remove_from: Option<u32>,
-    remove_to: Option<u32>,
-) -> Result<(), String> {
-    app.manage_pending_files(files);
-    app.manage_pending_preset(None);
-    app.manage_pending_custom_preset(None);
-    let _ = presets::save_trim_last(&TrimLast {
-        start_frames,
-        end_frames,
-        remove_from,
-        remove_to,
-    });
-    Ok(())
 }

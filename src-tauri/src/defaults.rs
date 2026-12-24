@@ -194,12 +194,8 @@ pub fn default_presets() -> Vec<Preset> {
             dither: None,
             bayer_scale: None,
             loop_mode: None,
-            // CRF here is a fallback only — when target_max_mb is set,
-            // the encoder computes an explicit bitrate from clip
-            // duration and ignores CRF. Leaving it at a quality-band
-            // value (not 23 default) keeps short clips from blowing
-            // through the budget when the bitrate calculation would
-            // otherwise pick something silly-low.
+            // Quality for clips that fit the budget anyway; longer ones
+            // are held to a bitrate worked out from target_max_mb.
             crf: Some(22),
             preset_speed: Some("medium".into()),
             video_bitrate: None,
