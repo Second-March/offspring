@@ -1,6 +1,6 @@
 [package]
 name = "offspring"
-version = "0.5.5"
+version = "0.6.0"
 description = "Offspring â€” right-click convert videos/images with FFmpeg"
 authors = ["Second March"]
 edition = "2021"
