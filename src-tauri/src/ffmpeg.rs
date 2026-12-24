@@ -55,26 +55,39 @@ pub enum EncodeInput {
     },
 }
 
-/// ffmpeg input args for a single file.
+/// Filter step that has to come first for files storing scene-linear light,
+/// which for us means OpenEXR. Ends in a comma when there is one.
 ///
-/// OpenEXR stores scene-linear light. Left alone, ffmpeg passes those
-/// values through as if they were already display-encoded and the result
-/// is far too dark (18% grey lands at 46/255 instead of 118), so EXR
-/// inputs get the sRGB transfer curve applied as they are decoded.
-fn file_input_args(path: &Path) -> Vec<OsString> {
-    let mut args = decoder_args(path);
-    args.push("-i".into());
-    args.push(path.as_os_str().to_owned());
-    args
+/// ffmpeg passes linear values through as if they were already
+/// display-encoded, and the result is far too dark: 18% grey lands at
+/// 46/255 instead of 118. The EXR decoder's own `-apply_trc` option did
+/// this too, until FFmpeg 9 removed it and made passing it an error.
+fn to_display_light(ffmpeg: &Path, input: &Path) -> &'static str {
+    match input.extension() {
+        Some(e) if e.eq_ignore_ascii_case("exr") && has_zscale(ffmpeg) => {
+            "zscale=pin=bt709:tin=linear:min=gbr:p=bt709:t=iec61966-2-1:m=gbr,"
+        }
+        _ => "",
+    }
 }
 
-fn decoder_args(path: &Path) -> Vec<OsString> {
-    match path.extension() {
-        Some(e) if e.eq_ignore_ascii_case("exr") => {
-            vec!["-apply_trc".into(), "iec61966_2_1".into()]
-        }
-        _ => Vec::new(),
+/// Was this ffmpeg built with the zscale filter? The builds we download
+/// are; a hand-picked minimal one may not be, and a wrong brightness beats
+/// a conversion that can't start. Asked once per binary.
+fn has_zscale(ffmpeg: &Path) -> bool {
+    static KNOWN: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, yes)) = known.iter().find(|(p, _)| p == ffmpeg) {
+        return *yes;
     }
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-filters"]).stdin(Stdio::null()).stderr(Stdio::null());
+    hide_console(&mut cmd);
+    let yes = cmd
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(" zscale "));
+    known.push((ffmpeg.to_path_buf(), yes));
+    yes
 }
 
 /// A scratch file in our own temp directory, deleted when dropped —
@@ -115,9 +128,9 @@ impl EncodeInput {
     /// image2 demuxer needs those before `-i` to interpret the pattern.
     fn input_args(&self) -> Vec<OsString> {
         match self {
-            Self::File(p) => file_input_args(p),
+            Self::File(p) => vec!["-i".into(), p.as_os_str().to_owned()],
             Self::Sequence { info, fps, gap_list } => {
-                let mut args = decoder_args(&info.first_frame_path());
+                let mut args: Vec<OsString> = Vec::new();
                 // f32's Display trims the trailing zero on whole numbers
                 // (24.0 → "24") and keeps the fraction for decimals
                 // (23.976 → "23.976"), which is exactly what ffmpeg
@@ -474,8 +487,23 @@ fn scale_expr(width: Option<u32>, height: Option<u32>) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn build_filter_chain(preset: &Preset) -> String {
     build_filter_chain_with_width(preset, None)
+}
+
+/// The preset's chain for one input, corrected first where the source
+/// needs it: every step after that expects display-encoded values.
+fn chain_for(ffmpeg: &Path, input: &EncodeInput, preset: &Preset, width: Option<u32>) -> String {
+    let fix = match input {
+        EncodeInput::File(p) => to_display_light(ffmpeg, p),
+        EncodeInput::Sequence { info, .. } => to_display_light(ffmpeg, &info.first_frame_path()),
+        EncodeInput::Concat { .. } => "",
+    };
+    match build_filter_chain_with_width(preset, width) {
+        chain if chain.is_empty() => fix.trim_end_matches(',').to_string(),
+        chain => format!("{fix}{chain}"),
+    }
 }
 
 /// Same chain as [`build_filter_chain`], but with the preset's target
@@ -1368,7 +1396,7 @@ pub fn encode_file_to(
             warn_if_over_budget(&out, target_mb, file_index, total_files, &input_display, &mut on_progress);
         }
         Format::Mp4 => {
-            let filter = with_even_dimensions(&build_filter_chain(preset));
+            let filter = with_even_dimensions(&chain_for(ffmpeg, input, preset, None));
             // Hardware encoder selection. The `use_cuda` flag is a
             // historical name — semantically it means "use the platform's
             // hardware H.264 encoder if available." On Windows that maps
@@ -1544,7 +1572,7 @@ pub fn encode_file_to(
             warn_if_over_budget(&out, target_mb, file_index, total_files, &input_display, &mut on_progress);
         }
         Format::ProRes => {
-            let filter = build_filter_chain(preset);
+            let filter = chain_for(ffmpeg, input, preset, None);
             // 422 HQ is the house default for a preset that predates
             // the field (or a user who never touched the dropdown) —
             // the tier most post workflows actually hand around.
@@ -1624,7 +1652,7 @@ pub fn encode_file_to(
             // greyscale/timecode — the same -vf graph works for stills
             // (every "video" filter in our chain is a per-frame op
             // that has no opinion about whether there's only one frame).
-            let filter = build_filter_chain(preset);
+            let filter = chain_for(ffmpeg, input, preset, None);
 
             on_progress(ProgressEvent {
                 file_index,
@@ -2275,7 +2303,7 @@ fn encode_gif_once(
     // `format=gray` lands mid-chain in the shared builder, still ahead of
     // the `palettegen` we append below, so a greyscale GIF's palette is
     // still generated from grey-only pixels.
-    let filter = build_filter_chain_with_width(preset, width_override);
+    let filter = chain_for(ffmpeg, input, preset, width_override);
 
     // Pass 1: palette
     //
@@ -2737,10 +2765,10 @@ pub fn encode_merge_filter(
             graph.push(';');
         }
         graph.push_str(&format!(
-            "[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,\
+            "[{i}:v]{fix}scale={w}:{h}:force_original_aspect_ratio=decrease,\
              pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,\
              setsar=1,fps={fps},format=yuv420p[v{i}]",
-            i = i, w = target_w, h = target_h, fps = target_fps,
+            fix = to_display_light(ffmpeg, &files[i]), w = target_w, h = target_h, fps = target_fps,
         ));
         if any_audio && !has_audio[i] {
             // concat pads a short track out to its segment's video, so
@@ -2790,7 +2818,7 @@ pub fn encode_merge_filter(
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", verbosity, "-y", "-hide_banner"]);
     for p in files {
-        cmd.args(file_input_args(p));
+        cmd.arg("-i").arg(p);
     }
     cmd.args(["-filter_complex", &graph]);
     cmd.args(["-map", "[v]"]);
@@ -3673,7 +3701,8 @@ pub fn encode_compare_files(
             norm.push(';');
         }
         norm.push_str(&format!(
-            "[{i}:v]scale=-2:{height}:flags=lanczos,fps={fps},setsar=1[v{i}]"
+            "[{i}:v]{}scale=-2:{height}:flags=lanczos,fps={fps},setsar=1[v{i}]",
+            to_display_light(ffmpeg, &files[i])
         ));
     }
     let mut stacked = String::new();
@@ -3722,7 +3751,7 @@ pub fn encode_compare_files(
         let mut pal_cmd = Command::new(ffmpeg);
         pal_cmd.args(["-v", &verbosity, "-y"]);
         for f in files {
-            pal_cmd.args(file_input_args(f));
+            pal_cmd.arg("-i").arg(f);
         }
         pal_cmd
             .args(["-filter_complex", &filter_p1])
@@ -3754,7 +3783,7 @@ pub fn encode_compare_files(
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", &verbosity, "-y", "-hide_banner"]);
         for f in files {
-            cmd.args(file_input_args(f));
+            cmd.arg("-i").arg(f);
         }
         cmd.arg("-i").arg(&palette.0);
         cmd.args(["-filter_complex", &filter_p2])
@@ -3785,7 +3814,7 @@ pub fn encode_compare_files(
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", &verbosity, "-y", "-hide_banner"]);
         for f in files {
-            cmd.args(file_input_args(f));
+            cmd.arg("-i").arg(f);
         }
         cmd.args(["-filter_complex", &filter])
             .args(["-map", "[vh]"])
@@ -4071,7 +4100,8 @@ pub fn encode_compare_grid_files(
                     }
                 };
                 filter_parts.push(format!(
-                    "[{i}:v]{inner},setsar=1{fps_suffix}[p{pi}]"
+                    "[{i}:v]{}{inner},setsar=1{fps_suffix}[p{pi}]",
+                    to_display_light(ffmpeg, &files[i])
                 ));
             }
             None => {
@@ -4171,7 +4201,7 @@ pub fn encode_compare_grid_files(
                 &format!("{:.3}", image_loop_duration),
             ]);
         }
-        cmd.args(file_input_args(p));
+        cmd.arg("-i").arg(p);
     }
 
     cmd.args(["-filter_complex", &filter])
@@ -4284,8 +4314,8 @@ fn codec_supports_alpha(codec: &crate::presets::ImageCodec) -> bool {
 fn probe_corner_color(ffmpeg: &Path, input: &Path) -> Option<(u8, u8, u8)> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-y"])
-        .args(file_input_args(input))
-        .args(["-vf", "crop=1:1:0:0,format=rgb24"])
+        .arg("-i").arg(input)
+        .args(["-vf", &format!("{}crop=1:1:0:0,format=rgb24", to_display_light(ffmpeg, input))])
         .args(["-frames:v", "1", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -4387,8 +4417,8 @@ pub fn encode_invert_files(
 
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", &verbosity, "-y", "-hide_banner"])
-            .args(file_input_args(input))
-            .args(["-vf", &filter])
+            .arg("-i").arg(input)
+            .args(["-vf", &format!("{}{filter}", to_display_light(ffmpeg, input))])
             .args(["-frames:v", "1"]);
         append_image_codec_args(&mut cmd, &codec);
         cmd.arg(&out);
@@ -4585,8 +4615,8 @@ pub fn encode_make_square_files(
 
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", &verbosity, "-y", "-hide_banner"])
-            .args(file_input_args(input))
-            .args(["-vf", &filter])
+            .arg("-i").arg(input)
+            .args(["-vf", &format!("{}{filter}", to_display_light(ffmpeg, input))])
             .args(["-frames:v", "1"]);
         append_image_codec_args(&mut cmd, &codec);
         cmd.arg(&out);
@@ -4669,7 +4699,8 @@ fn preview_frame_at(ffmpeg: &Path, input: &Path, time_seconds: f64, out_path: &P
     // frames we trade a few ms of seek inaccuracy for ~10x speed.
     cmd.args(["-v", "error", "-y"])
         .args(["-ss", &format!("{time_seconds}")])
-        .args(file_input_args(input))
+        .arg("-i").arg(input)
+        .args(["-vf", &format!("{}null", to_display_light(ffmpeg, input))])
         .args(["-frames:v", "1"])
         .args(["-q:v", "5"])
         .arg(out_path)
@@ -5169,7 +5200,8 @@ fn encode_compare_images(
         if i > 0 {
             norm.push(';');
         }
-        norm.push_str(&format!("[{i}:v]scale=-2:{height}:flags=lanczos[v{i}]"));
+        let fix = to_display_light(ffmpeg, &files[i]);
+        norm.push_str(&format!("[{i}:v]{fix}scale=-2:{height}:flags=lanczos[v{i}]"));
     }
     let mut stacked = String::new();
     for i in 0..n {
@@ -5204,7 +5236,7 @@ fn encode_compare_images(
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", &verbosity, "-y", "-hide_banner"]);
     for f in files {
-        cmd.args(file_input_args(f));
+        cmd.arg("-i").arg(f);
     }
     let filter = format!("{norm};{stacked}[vh]");
     cmd.args(["-filter_complex", &filter])
