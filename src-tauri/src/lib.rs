@@ -11,7 +11,9 @@ mod debug_log;
 mod defaults;
 #[cfg(test)]
 mod e2e;
+mod encoder;
 mod ffmpeg;
+mod hdr;
 mod heic;
 mod integration;
 mod jobs;

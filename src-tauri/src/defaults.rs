@@ -1,4 +1,4 @@
-use crate::presets::{Crop, Dither, Format, ImageCodec, Preset, ProResProfile};
+use crate::presets::{AudioCodec, Crop, Dither, Format, ImageCodec, Preset, ProResProfile};
 
 pub fn default_presets() -> Vec<Preset> {
     vec![
@@ -48,6 +48,7 @@ pub fn default_presets() -> Vec<Preset> {
             suffix: "_720p".into(),
             width: Some(1280),
             height: Some(720),
+            pad: Some(false),
             crf: Some(23),
             preset_speed: Some("medium".into()),
             audio_bitrate: Some("128k".into()),
@@ -62,6 +63,7 @@ pub fn default_presets() -> Vec<Preset> {
             suffix: "_720p_10mb".into(),
             width: Some(1280),
             height: Some(720),
+            pad: Some(false),
             // Quality for clips that fit the budget anyway; longer ones
             // are held to a bitrate worked out from target_max_mb.
             crf: Some(22),
@@ -149,6 +151,28 @@ pub fn default_presets() -> Vec<Preset> {
             image_quality: Some(6),
             strip_metadata: Some(true),
             order: 23,
+            ..Preset::default()
+        },
+
+        // ---- Audio presets ----
+        // From an audio file, or the soundtrack of a video.
+        Preset {
+            id: "audio_mp3_192".into(),
+            name: "MP3 192k".into(),
+            format: Format::Audio,
+            suffix: "_192k".into(),
+            audio_codec: Some(AudioCodec::Mp3),
+            audio_bitrate: Some("192k".into()),
+            order: 30,
+            ..Preset::default()
+        },
+        Preset {
+            id: "audio_wav".into(),
+            name: "WAV".into(),
+            format: Format::Audio,
+            suffix: "_audio".into(),
+            audio_codec: Some(AudioCodec::Wav),
+            order: 31,
             ..Preset::default()
         },
     ]
