@@ -94,7 +94,7 @@ Each release ships two installers built from the same source tree:
 | Win11 modern (top-level) right-click menu | Yes (default on) | **No** |
 | Self-signed cert in `CurrentUser\TrustedPeople` | Yes | **No, never** |
 | Shipped shell-extension DLL + MSIX packages | Yes | **No** |
-| Compile-time-included FFmpeg downloader | Yes (auto on first launch if not present, or manual via Settings) | **No (code compiled out)** |
+| Compile-time-included FFmpeg downloader | Yes (runs only when the user clicks Download) | **No (code compiled out)** |
 | Compile-time-included in-app updater | Yes (minisign-verified) | **No (code compiled out)** |
 
 Studio's "No" rows are not feature toggles. The Rust code is gated behind a Cargo feature flag (`studio`); building with `--features studio` *literally removes* the HTTP modules (`bootstrap.rs`, `updates.rs`) and the cert/MSIX integration paths (`modern_menu.rs`) from the compiled binary. The studio binary contains no code path that calls `github.com` or `certutil.exe`. The two variants can coexist on the same Windows account — separate AppIds, separate install dirs, separate data folders, separate registry namespaces.

@@ -5,13 +5,14 @@
 //! alongside. ffmpeg stitches the grid together on its own, but only when
 //! nothing else is asked of it: add a `-vf` and it refuses, use a
 //! `-filter_complex` and it hands over a single tile. So the photo is
-//! decoded once to a scratch PNG and every tool works from that.
+//! decoded once to a scratch bitmap and every tool works from that.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 
@@ -28,21 +29,32 @@ thread_local! {
     static DECODED: RefCell<HashMap<PathBuf, TempFile>> = RefCell::new(HashMap::new());
 }
 
-/// Path of a PNG holding the full photo, decoding it on first use.
+/// The photo last opened in a Modify window. Its commands (size, preview,
+/// then the encode) each run on a thread of their own and would otherwise
+/// all decode the same file again.
+static SHARED: Mutex<Option<(PathBuf, TempFile)>> = Mutex::new(None);
+
+/// Path of a bitmap holding the full photo, decoding it on first use.
 pub fn decoded(ffmpeg: &Path, photo: &Path) -> Result<PathBuf> {
     if let Some(done) = DECODED.with(|d| d.borrow().get(photo).map(|t| t.0.clone())) {
         return Ok(done);
     }
-    let png = TempFile::new("photo", "png");
-    // Speed over size: this file lives for seconds.
+    if let Some((path, file)) = &*SHARED.lock().unwrap_or_else(|e| e.into_inner()) {
+        if path == photo {
+            return Ok(file.0.clone());
+        }
+    }
+    // BMP rather than PNG: it is only read once or twice, and packing 24
+    // million pixels takes longer than decoding them.
+    let bitmap = TempFile::new("photo", "bmp");
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-y", "-i"])
         .arg(photo)
-        .args(["-frames:v", "1", "-compression_level", "1", "-update", "1"])
-        .arg(&png.0);
+        .args(["-frames:v", "1", "-update", "1"])
+        .arg(&bitmap.0);
     run(cmd).context("This photo couldn't be read")?;
 
-    if let (Some((w, h)), Some((pw, ph))) = (grid_size(ffmpeg, photo), png_size(&png.0)) {
+    if let (Some((w, h)), Some((pw, ph))) = (grid_size(ffmpeg, photo), bitmap_size(&bitmap.0)) {
         // Either way round: the photo's rotation is applied on decode.
         if (w, h) != (pw, ph) && (w, h) != (ph, pw) {
             bail!(
@@ -57,19 +69,19 @@ pub fn decoded(ffmpeg: &Path, photo: &Path) -> Result<PathBuf> {
         // colour profile, so the wider colours would be read as sRGB and
         // look dull. Convert them for real. (A build without zscale keeps
         // the photo as it is: slightly dull beats not at all.)
-        let srgb = TempFile::new("photo", "srgb.png");
+        let srgb = TempFile::new("photo", "srgb.bmp");
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", "error", "-y", "-i"])
-            .arg(&png.0)
+            .arg(&bitmap.0)
             .args([
                 "-vf",
-                "format=gbrp,zscale=pin=smpte432:tin=iec61966-2-1:min=gbr:p=bt709:t=iec61966-2-1:m=gbr,format=rgb24",
+                "format=gbrp,zscale=pin=smpte432:tin=iec61966-2-1:min=gbr:p=bt709:t=iec61966-2-1:m=gbr,format=bgr24",
             ])
-            .args(["-compression_level", "1", "-update", "1"])
+            .args(["-update", "1"])
             .arg(&srgb.0);
-        if run(cmd).is_ok() { srgb } else { png }
+        if run(cmd).is_ok() { srgb } else { bitmap }
     } else {
-        png
+        bitmap
     };
     let path = result.0.clone();
     DECODED.with(|d| d.borrow_mut().insert(photo.to_path_buf(), result));
@@ -80,6 +92,19 @@ pub fn decoded(ffmpeg: &Path, photo: &Path) -> Result<PathBuf> {
 /// 48 MP photo takes tens of megabytes, and a few hundred add up.
 pub fn forget_decoded() {
     DECODED.with(|d| d.borrow_mut().clear());
+}
+
+/// Hand this thread's decoded photo on to whichever thread wants it next,
+/// in place of the one shared before.
+pub fn share_decoded() {
+    if let Some(entry) = DECODED.with(|d| d.borrow_mut().drain().next()) {
+        *SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+    }
+}
+
+/// Delete the shared photo; statics aren't dropped when the app quits.
+pub fn forget_shared() {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 fn run(mut cmd: Command) -> Result<()> {
@@ -107,12 +132,12 @@ fn grid_size(ffmpeg: &Path, photo: &Path) -> Option<(u32, u32)> {
     Some((first("width=")?, first("height=")?))
 }
 
-/// Width and height from a PNG's fixed-position header.
-fn png_size(png: &Path) -> Option<(u32, u32)> {
-    let mut head = [0u8; 24];
-    std::fs::File::open(png).ok()?.read_exact(&mut head).ok()?;
-    let at = |i: usize| u32::from_be_bytes(head[i..i + 4].try_into().unwrap());
-    Some((at(16), at(20)))
+/// Width and height from a BMP's fixed-position header.
+fn bitmap_size(bitmap: &Path) -> Option<(u32, u32)> {
+    let mut head = [0u8; 26];
+    std::fs::File::open(bitmap).ok()?.read_exact(&mut head).ok()?;
+    let at = |i: usize| i32::from_le_bytes(head[i..i + 4].try_into().unwrap()).unsigned_abs();
+    Some((at(18), at(22)))
 }
 
 /// Does the photo's embedded profile say Display P3? ffmpeg doesn't pass

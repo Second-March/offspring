@@ -379,11 +379,15 @@ pub fn run() {
             // job away. Stay up until both are dealt with —
             // `exit_if_idle` quits once they are. An explicit exit
             // carries a code and is never held up.
-            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
-                let waiting = app.state::<PendingState>().has_incoming();
-                if waiting || jobs::active() > 0 {
-                    api.prevent_exit();
+            match event {
+                tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                    let waiting = app.state::<PendingState>().has_incoming();
+                    if waiting || jobs::active() > 0 {
+                        api.prevent_exit();
+                    }
                 }
+                tauri::RunEvent::Exit => heic::forget_shared(),
+                _ => {}
             }
         });
     dlog!("tauri run() returned (event loop exited cleanly)");

@@ -1033,7 +1033,7 @@ pub fn prepare_modify(window: WebviewWindow, spec: ModifySpec) {
 pub fn media_info(path: String) -> Result<Option<MediaInfo>, String> {
     let (_, ffmpeg_path) = encode_env()?;
     let info = ffmpeg::media_info(&ffmpeg_path, Path::new(&path));
-    heic::forget_decoded();
+    heic::share_decoded();
     Ok(info)
 }
 
@@ -1055,7 +1055,7 @@ pub fn extract_preview_frame(path: String, time_seconds: f64) -> Result<String, 
     let (_, ffmpeg_path) = encode_env()?;
     let out = preview_path("jpg")?;
     let result = ffmpeg::extract_preview_frame(&ffmpeg_path, Path::new(&path), time_seconds, &out);
-    heic::forget_decoded();
+    heic::share_decoded();
     result.map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
 }
@@ -1068,16 +1068,18 @@ pub fn make_preview_clip(window: WebviewWindow, path: String) -> Result<String, 
     let (_, ffmpeg_path) = encode_env()?;
     let out = preview_path("mp4")?;
     let report = Report::new(&window);
-    jobs::register(&report.window)
+    let result = jobs::register(&report.window)
         .run(|| {
             ffmpeg::make_preview_clip(&ffmpeg_path, Path::new(&path), &out, |ev| {
                 if let Some(p) = ev.percent {
                     report.emit("preview-progress", p);
                 }
             })
-        })
-        .map_err(|e| e.to_string())?;
+        });
+    // Before looking at the result: closing the window is what cancels
+    // this, and the app has been waiting for it to stop.
     exit_if_idle(&report.app);
+    result.map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
 }
 

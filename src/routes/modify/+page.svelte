@@ -189,7 +189,7 @@
   });
 
   function onKey(e: KeyboardEvent) {
-    if ((e.target as HTMLElement).closest("input, select, button, textarea")) return;
+    if (e.target instanceof Element && e.target.closest("input, select, button, textarea")) return;
     if (e.key === "Escape") return cancel();
     if (!videoSrc || total === 0) return;
     const step = e.shiftKey ? 10 : 1;

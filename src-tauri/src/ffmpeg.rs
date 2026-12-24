@@ -4401,6 +4401,8 @@ fn preview_frame_at(ffmpeg: &Path, input: &Path, time_seconds: f64, out_path: &P
     cmd.args(["-v", "error", "-y"])
         .args(["-ss", &format!("{time_seconds}")])
         .args(file_input_args(ffmpeg, input)?)
+        // No bigger than it will be shown.
+        .args(["-vf", "scale='min(1600,iw)':-2"])
         .args(["-frames:v", "1"])
         .args(["-q:v", "5"])
         .arg(out_path)
