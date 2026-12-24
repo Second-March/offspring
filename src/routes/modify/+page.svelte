@@ -33,6 +33,7 @@
     try {
       // Explorer keeps the foreground when it launches us; a moment of
       // always-on-top is what brings the window in front of it.
+      await api.afterFirstPaint();
       await w.show();
       await w.unminimize();
       await w.setAlwaysOnTop(true);

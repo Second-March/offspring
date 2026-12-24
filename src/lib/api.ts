@@ -293,7 +293,8 @@ export function afterFirstPaint(): Promise<void> {
   return new Promise((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
     // WebKit doesn't paint a window that is hidden or on a locked screen, so
-    // a page that only shows its window after this could wait for ever.
-    setTimeout(resolve, 300);
+    // a page that only shows its window after this could wait for ever. On
+    // Windows the paint does come; give a slow PC the time for it.
+    setTimeout(resolve, navigator.userAgent.includes("Macintosh") ? 300 : 3000);
   });
 }

@@ -1124,9 +1124,9 @@ fn activate_app_macos(app: &tauri::AppHandle) {
     });
 }
 
-/// upper-left of primary monitor). Handles per-monitor DPI correctly by
-/// scaling cursor physical → monitor-local logical coords.
-fn position_near_cursor(app: &tauri::AppHandle, w: f64, h: f64) -> Option<(f64, f64)> {
+/// Where to open a `w` × `h` window so that it is centred on the cursor and
+/// all of it can be seen: `(x, y, w, h)` in logical pixels.
+fn place_near_cursor(app: &tauri::AppHandle, w: f64, h: f64) -> Option<(f64, f64, f64, f64)> {
     let cursor = app.cursor_position().ok()?;
     let mon = app
         .monitor_from_point(cursor.x, cursor.y)
@@ -1134,33 +1134,27 @@ fn position_near_cursor(app: &tauri::AppHandle, w: f64, h: f64) -> Option<(f64, 
         .flatten()
         .or_else(|| app.primary_monitor().ok().flatten())?;
     let scale = mon.scale_factor();
-    let cx = cursor.x / scale;
-    let cy = cursor.y / scale;
-    let mut lx = cx - w / 2.0;
-    let mut ly = cy - h / 2.0;
-    let mon_pos = mon.position();
-    let mon_size = mon.size();
-    let mon_lx = mon_pos.x as f64 / scale;
-    let mon_ly = mon_pos.y as f64 / scale;
-    let mon_lw = mon_size.width as f64 / scale;
-    let mon_lh = mon_size.height as f64 / scale;
-    let margin = 8.0;
-    // `f64::clamp` PANICS when min > max, and that is reachable: the
-    // window doesn't fit the monitor whenever `w + 2*margin > mon_lw`.
-    // The 920x760 Modify window on a 1920x1080 screen at 150% scaling —
-    // Windows' own default for most 1080p laptops — gives a logical
-    // 1280x720, so `mon_ly + 720 - 760 - 8 < mon_ly + 8` and the app
-    // aborted (release builds are `panic = "abort"`) the moment the
-    // user opened the dialog.
-    //
-    // Flooring each maximum at its own minimum degrades gracefully
-    // instead: an oversized window pins to the monitor's top-left
-    // margin rather than taking the process down.
-    let max_x = (mon_lx + mon_lw - w - margin).max(mon_lx + margin);
-    let max_y = (mon_ly + mon_lh - h - margin).max(mon_ly + margin);
-    lx = lx.clamp(mon_lx + margin, max_x);
-    ly = ly.clamp(mon_ly + margin, max_y);
-    Some((lx, ly))
+    // The work area: the screen without its taskbar, Dock and menu bar.
+    let area = mon.work_area();
+    let (x, w) = fit(cursor.x, w, area.position.x, area.size.width, scale, 0.0);
+    // Sizes are without the title bar on Windows, and with it on a Mac.
+    let titlebar = if cfg!(windows) { 32.0 } else { 0.0 };
+    let (y, h) = fit(cursor.y, h, area.position.y, area.size.height, scale, titlebar);
+    Some((x, y, w, h))
+}
+
+/// One axis of `place_near_cursor`. The screen is in physical pixels,
+/// `size` and the result are logical. A window that is too big for the
+/// screen is made to fit it: a 1080p laptop at 150%, Windows' own default,
+/// has only 720 logical pixels of height.
+fn fit(cursor: f64, size: f64, start: i32, length: u32, scale: f64, extra: f64) -> (f64, f64) {
+    const MARGIN: f64 = 8.0;
+    let first = start as f64 / scale + MARGIN;
+    let room = (length as f64 / scale - 2.0 * MARGIN - extra).max(1.0);
+    let size = size.min(room);
+    // Not `clamp`, which panics if rounding ever puts max below min.
+    let at = (cursor / scale - size / 2.0).min(first + room - size).max(first);
+    (at, size)
 }
 
 /// Start building the window for `job` and hand the job to it.
@@ -1197,6 +1191,9 @@ pub fn open_window_for(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Resul
     }
 }
 
+/// Do windows show before their page has drawn anything?
+const SHOW_AT_ONCE: bool = cfg!(target_os = "macos");
+
 /// Size of the progress toast. The page grows it when there is an error
 /// or a note to read.
 const TOAST: (f64, f64) = (340.0, 64.0);
@@ -1205,7 +1202,7 @@ const TOAST: (f64, f64) = (340.0, 64.0);
 /// system titlebar would only add height — more of it than the toast has.
 fn open_progress_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     let (pw, ph) = TOAST;
-    // `.visible(true)` is deliberate on macOS: when this window is
+    // Visible from the start on macOS, and there only: when this window is
     // opened in response to a Services-flow pick (picker → preset →
     // here), the picker JS calls `getCurrentWindow().close()` the
     // instant `pick_run_preset` resolves, before the progress route's
@@ -1216,21 +1213,20 @@ fn open_progress_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Resu
     // makes the OS window grant activation at creation time, so it
     // stays in front when the picker closes a tick later.
     //
-    // Cost: a brief blank window before the webview paints. Tradeoff
-    // is acceptable; an invisible "encoding now" window is the worst
-    // possible UX.
+    // Cost: a brief blank window before the webview paints. Windows has no
+    // picker, so there the page shows the window once it has something in it.
     let mut b = job_window(app, "progress", job)
         .title("Offspring — Encoding")
         .inner_size(pw, ph)
         .resizable(false)
         .always_on_top(true)
-        .visible(true);
+        .visible(SHOW_AT_ONCE);
     #[cfg(windows)]
     {
         b = b.decorations(false);
     }
-    if let Some((x, y)) = position_near_cursor(app, pw, ph) {
-        b = b.position(x, y);
+    if let Some((x, y, w, h)) = place_near_cursor(app, pw, ph) {
+        b = b.position(x, y).inner_size(w, h);
     }
     let w = b.build()?;
     #[cfg(target_os = "macos")]
@@ -1277,8 +1273,8 @@ fn open_custom_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result
         // See `open_progress_window` for why this is hidden-by-default.
         // The Custom route reveals itself in `onMount` after first paint.
         .visible(false);
-    if let Some((x, y)) = position_near_cursor(app, pw, ph) {
-        b = b.position(x, y);
+    if let Some((x, y, w, h)) = place_near_cursor(app, pw, ph) {
+        b = b.position(x, y).inner_size(w, h);
     }
     b.build()?;
     Ok(())
@@ -1294,7 +1290,7 @@ fn open_custom_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result
 fn open_modify_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     // Short enough for a 1080p laptop at 150% scaling (720 logical px).
     let (pw, ph) = (980.0, 660.0);
-    // visible(true): see comment on open_progress_window — when this
+    // SHOW_AT_ONCE: see comment on open_progress_window — when this
     // is opened from the macOS Services picker, the picker closes
     // itself the moment we return, and a deferred show() from the
     // frontend can no longer activate the app once the picker is
@@ -1305,9 +1301,9 @@ fn open_modify_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result
         .min_inner_size(760.0, 500.0)
         .resizable(true)
         .focused(true)
-        .visible(true);
-    if let Some((x, y)) = position_near_cursor(app, pw, ph) {
-        b = b.position(x, y);
+        .visible(SHOW_AT_ONCE);
+    if let Some((x, y, w, h)) = place_near_cursor(app, pw, ph) {
+        b = b.position(x, y).inner_size(w, h);
     }
     let w = b.build()?;
     let _ = w.unminimize();
@@ -1386,8 +1382,8 @@ fn open_pick_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<(
         .resizable(true)
         .focused(true)
         .visible(false);
-    if let Some((x, y)) = position_near_cursor(app, pw, ph) {
-        b = b.position(x, y);
+    if let Some((x, y, w, h)) = place_near_cursor(app, pw, ph) {
+        b = b.position(x, y).inner_size(w, h);
     }
     let w = b.build()?;
     let _ = w.unminimize();
@@ -1406,7 +1402,7 @@ fn open_pick_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<(
 /// with the params baked into the URL.
 fn open_compare_grid_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     let (pw, ph) = (460.0, 440.0);
-    // visible(true): see comment on open_progress_window for why we
+    // SHOW_AT_ONCE: see comment on open_progress_window for why we
     // can't rely on a frontend-deferred show() in the Services-picker
     // flow.
     let mut b = job_window(app, "compare-grid", job)
@@ -1415,9 +1411,9 @@ fn open_compare_grid_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::
         .min_inner_size(380.0, 280.0)
         .resizable(true)
         .focused(true)
-        .visible(true);
-    if let Some((x, y)) = position_near_cursor(app, pw, ph) {
-        b = b.position(x, y);
+        .visible(SHOW_AT_ONCE);
+    if let Some((x, y, w, h)) = place_near_cursor(app, pw, ph) {
+        b = b.position(x, y).inner_size(w, h);
     }
     let w = b.build()?;
     let _ = w.set_focus();
@@ -1472,8 +1468,8 @@ pub fn open_main_window(app: &tauri::AppHandle) -> anyhow::Result<()> {
             .hidden_title(true)
             .traffic_light_position(tauri::LogicalPosition::new(18.0, 38.0));
     }
-    if let Some((x, y)) = position_near_cursor(app, pw, ph) {
-        b = b.position(x, y);
+    if let Some((x, y, w, h)) = place_near_cursor(app, pw, ph) {
+        b = b.position(x, y).inner_size(w, h);
     }
     let w = b.build()?;
 
@@ -1552,5 +1548,18 @@ mod tests {
         assert!(matches!(&inputs[..], [EncodeInput::Sequence { info, .. }] if info.frame_count == 4));
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_open_where_all_of_them_can_be_seen() {
+        // Roomy: centred on the cursor, size untouched.
+        assert_eq!(fit(1000.0, 400.0, 0, 2000, 1.0, 0.0), (800.0, 400.0));
+        // Cursor in a corner: pushed back inside, clear of the title bar.
+        assert_eq!(fit(1990.0, 400.0, 0, 2000, 1.0, 32.0), (1560.0, 400.0));
+        assert_eq!(fit(5.0, 400.0, 0, 2000, 1.0, 0.0), (8.0, 400.0));
+        // 1080p at 150% with a taskbar: 672 logical pixels, for a window of 820.
+        assert_eq!(fit(500.0, 820.0, 0, 1008, 1.5, 32.0), (8.0, 624.0));
+        // A second screen, left of the first.
+        assert_eq!(fit(-1900.0, 400.0, -1920, 1920, 1.0, 0.0), (-1912.0, 400.0));
     }
 }
