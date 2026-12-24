@@ -292,5 +292,8 @@ export function onUpdateDownload(
 export function afterFirstPaint(): Promise<void> {
   return new Promise((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    // WebKit doesn't paint a window that is hidden or on a locked screen, so
+    // a page that only shows its window after this could wait for ever.
+    setTimeout(resolve, 300);
   });
 }
