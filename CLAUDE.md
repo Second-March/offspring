@@ -1,7 +1,21 @@
 # offspring
 
-Notes for working in this repo. Currently covers Windows code signing only —
-add sections as things are learned, rather than documenting the obvious.
+Notes for working in this repo. Add sections as things are learned, rather than
+documenting the obvious.
+
+## macOS checks run on our own Mac, but NOT as a GitHub runner
+
+`tools/mac-ci.sh` sends a commit to a Mac over SSH, runs `cargo check` and every
+test there (the ones that need FFmpeg too, if that Mac has Offspring's), and posts
+the result on the commit as `Rust (macOS)`. `--on-push` makes a clone do this for
+each push to origin, in the background; its log is `.git/mac-ci.log`. The host is
+in `git config offspring.mac`, never in the repo.
+
+**Don't turn that Mac into a self-hosted runner**, for the reason given for
+BEEFCAKE below: the repo is public, so any pull request could run its code there.
+The script is safe only because it never waits for work and refuses code that
+came from a fork. `release.yml` still builds the Mac app on GitHub's own Macs,
+because that is where the Apple signing secrets are.
 
 ## Windows code signing (SSL.com eSigner)
 
