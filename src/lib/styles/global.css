@@ -255,6 +255,8 @@ label {
 .fmt-tag.mp4    { background: var(--c-primary-tint); color: #0D47A1; }
 .fmt-tag.prores { background: #EDE9FE; color: #5B21B6; }
 .fmt-tag.image  { background: #DCFCE7; color: #166534; }
+.fmt-tag.webm   { background: #CCFBF1; color: #115E59; }
+.fmt-tag.audio  { background: #FCE7F3; color: #9D174D; }
 
 /* ---- Status dot ------------------------------------------------------ */
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
