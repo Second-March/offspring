@@ -54,14 +54,19 @@ pub fn decoded(ffmpeg: &Path, photo: &Path) -> Result<PathBuf> {
         .arg(&bitmap.0);
     run(cmd).context("This photo couldn't be read")?;
 
-    if let (Some((w, h)), Some((pw, ph))) = (grid_size(ffmpeg, photo), bitmap_size(&bitmap.0)) {
+    // An FFmpeg that can't put the tiles together hands back one of them,
+    // without a word.
+    let whole = match (grid_size(ffmpeg, photo), bitmap_size(&bitmap.0)) {
+        (Grid::Unknown, _) => false,
         // Either way round: the photo's rotation is applied on decode.
-        if (w, h) != (pw, ph) && (w, h) != (ph, pw) {
-            bail!(
-                "This version of FFmpeg is too old to read iPhone photos. \
-                 Update it under Settings → FFmpeg."
-            );
-        }
+        (Grid::Tiles(w, h), Some(got)) => got == (w, h) || got == (h, w),
+        _ => true,
+    };
+    if !whole {
+        bail!(
+            "This version of FFmpeg is too old to read iPhone photos. \
+             Update it under Settings → FFmpeg."
+        );
     }
 
     let result = if is_display_p3(photo) {
@@ -117,19 +122,35 @@ fn run(mut cmd: Command) -> Result<()> {
     Ok(())
 }
 
-/// Size of the main picture's tile grid. `None` for a photo stored whole,
-/// or when ffprobe is too old to know about grids.
-fn grid_size(ffmpeg: &Path, photo: &Path) -> Option<(u32, u32)> {
+enum Grid {
+    /// Size of the picture the tiles make up.
+    Tiles(u32, u32),
+    /// Stored whole, or there is no ffprobe to ask.
+    None,
+    /// ffprobe is from before FFmpeg knew about grids.
+    Unknown,
+}
+
+fn grid_size(ffmpeg: &Path, photo: &Path) -> Grid {
     let mut cmd = Command::new(ffmpeg.with_file_name(FFPROBE_FILENAME));
-    cmd.args(["-v", "error", "-show_entries", "stream_group_component=width,height"])
+    // `stream_group` is asked for only because ffprobe 7 leaves the
+    // components out without it.
+    cmd.args(["-v", "error", "-show_entries", "stream_group=index:stream_group_component=width,height"])
         .args(["-of", "default=nw=1"])
         .arg(photo)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     hide_console(&mut cmd);
-    let text = String::from_utf8_lossy(&cmd.output().ok()?.stdout).into_owned();
+    let Ok(out) = cmd.output() else { return Grid::None };
+    if !out.status.success() {
+        return Grid::Unknown;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
     let first = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().parse().ok());
-    Some((first("width=")?, first("height=")?))
+    match (first("width="), first("height=")) {
+        (Some(w), Some(h)) => Grid::Tiles(w, h),
+        _ => Grid::None,
+    }
 }
 
 /// Width and height from a BMP's fixed-position header.

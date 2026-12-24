@@ -1,0 +1,64 @@
+{
+  "ffmpeg_path": null,
+  "verbosity": null,
+  "sendto_enabled": null,
+  "modern_menu_enabled": null,
+  "modern_menu_split_layout": null,
+  "color_management": null,
+  "seen_macos_services_hint": null,
+  "tools": {
+    "sequence": {
+      "enabled": true,
+      "min_digits": 4,
+      "default_fps": 24.0
+    },
+    "merge": {
+      "enabled": true
+    },
+    "grayscale": {
+      "enabled": true
+    },
+    "compare": {
+      "enabled": true
+    },
+    "overlay": {
+      "enabled": false,
+      "top_left": "filename",
+      "top_right": "none",
+      "bottom_left": "none",
+      "bottom_right": "timecode",
+      "custom_text": "",
+      "custom_text_2": "",
+      "opacity": 90,
+      "color": "white",
+      "border": false,
+      "metadata": true,
+      "guides": false,
+      "show_16_9": true,
+      "show_9_16": true,
+      "show_4_5": false,
+      "color_16_9": "0xe5484d",
+      "color_9_16": "0x00c2d7",
+      "color_4_5": "0xf5d90a",
+      "guides_opacity": 90,
+      "metadata_font_scale": 100,
+      "watermark_enabled": false,
+      "watermark_path": "",
+      "watermark_opacity": 100
+    },
+    "trim": {
+      "enabled": true
+    },
+    "invert": {
+      "enabled": true,
+      "clamp": false
+    },
+    "make_square": {
+      "enabled": true,
+      "fill_mode": "transparent"
+    },
+    "modify": {
+      "enabled": true
+    }
+  }
+}

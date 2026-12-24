@@ -1212,3 +1212,70 @@ pub fn save_custom_last(p: &Preset) -> Result<()> {
     let json = serde_json::to_string_pretty(p)?;
     write_json_atomic(&path, &json)
 }
+
+/// Someone updating from 0.5.5 brings the files it wrote. The fixtures are
+/// what a fresh 0.5.5 install saves.
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use serde_json::Value;
+
+    const PRESETS: &str = include_str!("../testdata/presets-0.5.5.json");
+    const SETTINGS: &str = include_str!("../testdata/settings-0.5.5.json");
+
+    /// Everything in `old` that `new` lost or changed, as paths.
+    fn lost(old: &Value, new: &Value, at: &str, out: &mut Vec<String>) {
+        match (old, new) {
+            (Value::Object(old), Value::Object(new)) => {
+                for (key, value) in old {
+                    let at = format!("{at}/{key}");
+                    match new.get(key) {
+                        Some(now) => lost(value, now, &at, out),
+                        // Nothing was set, so nothing is lost.
+                        None if value.is_null() => {}
+                        None => out.push(at),
+                    }
+                }
+            }
+            (Value::Array(old), Value::Array(new)) if old.len() == new.len() => {
+                for (i, (old, new)) in old.iter().zip(new).enumerate() {
+                    lost(old, new, &format!("{at}/{i}"), out);
+                }
+            }
+            _ if old == new => {}
+            _ => out.push(at.to_string()),
+        }
+    }
+
+    fn check(presets: &str, settings: &str) {
+        let loaded: Vec<Preset> = serde_json::from_str(presets).expect("presets still load");
+        let (old, new) = (serde_json::from_str(presets).unwrap(), serde_json::to_value(&loaded).unwrap());
+        let mut out = Vec::new();
+        lost(&old, &new, "", &mut out);
+        assert!(out.is_empty(), "presets changed: {out:?}");
+
+        let loaded: Settings = serde_json::from_str(settings).expect("settings still load");
+        let (old, new) = (serde_json::from_str(settings).unwrap(), serde_json::to_value(&loaded).unwrap());
+        lost(&old, &new, "", &mut out);
+        // Trim is part of Modify now, and colours are always managed.
+        out.retain(|p| p != "/tools/trim" && p != "/color_management");
+        assert!(out.is_empty(), "settings changed: {out:?}");
+    }
+
+    #[test]
+    fn a_0_5_5_profile_survives_the_update() {
+        check(PRESETS, SETTINGS);
+    }
+
+    #[test]
+    fn so_does_a_customised_one() {
+        let presets = PRESETS.replacen("\"enabled\": true", "\"enabled\": false", 2);
+        let settings = SETTINGS
+            .replace("\"enabled\": true", "\"enabled\": false")
+            .replace("\"modern_menu_enabled\": null", "\"modern_menu_enabled\": true")
+            .replace("\"color_management\": null", "\"color_management\": true")
+            .replace("\"min_digits\": 4", "\"min_digits\": 3");
+        assert_ne!(settings, SETTINGS);
+        check(&presets, &settings);
+    }
+}
