@@ -17,6 +17,10 @@ pub struct Preset {
     pub enabled: bool,
     #[serde(default)]
     pub icon: Option<String>,
+    /// `gif`, `mp4`, `webm`, `prores`, `image` or `audio`. Kept as text so that a format
+    /// this DLL doesn't know yet can't fail the parse and empty the menu.
+    #[serde(default)]
+    pub format: String,
 }
 
 /// Settings subset the shell-ext cares about. We deliberately mirror
@@ -40,6 +44,8 @@ pub struct Settings {
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct ToolsSettings {
     #[serde(default)]
+    pub sequence: SequenceTool,
+    #[serde(default)]
     pub merge: MergeTool,
     #[serde(default)]
     pub grayscale: GrayscaleTool,
@@ -48,13 +54,25 @@ pub struct ToolsSettings {
     #[serde(default)]
     pub overlay: OverlayTool,
     #[serde(default)]
-    pub trim: TrimTool,
-    #[serde(default)]
     pub invert: InvertTool,
     #[serde(default)]
     pub make_square: MakeSquareTool,
     #[serde(default)]
     pub modify: ModifyTool,
+}
+
+/// Decides which stills count as frames of a sequence, and so get the
+/// video presets.
+#[derive(Deserialize, Clone, Debug)]
+pub struct SequenceTool {
+    pub enabled: bool,
+    pub min_digits: u32,
+}
+
+impl Default for SequenceTool {
+    fn default() -> Self {
+        Self { enabled: true, min_digits: 4 }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -102,17 +120,6 @@ pub struct OverlayTool {
 impl Default for OverlayTool {
     fn default() -> Self {
         Self { enabled: false }
-    }
-}
-
-#[derive(Deserialize, Clone, Debug)]
-pub struct TrimTool {
-    pub enabled: bool,
-}
-
-impl Default for TrimTool {
-    fn default() -> Self {
-        Self { enabled: true }
     }
 }
 

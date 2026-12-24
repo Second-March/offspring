@@ -35,6 +35,13 @@
 // implementations below.
 #[cfg(windows)]
 pub mod context_menu;
+// The rules for which entry works on which file. One source for both
+// Windows menus: the shell extension is a separate crate that must stay
+// small, so it owns the file and the app compiles it in from there.
+#[cfg(windows)]
+#[path = "../../../shell-ext/src/menu_rules.rs"]
+#[allow(dead_code)] // classifying file names is only needed over there
+mod menu_rules;
 #[cfg(windows)]
 pub mod modern_menu;
 #[cfg(windows)]

@@ -1,9 +1,9 @@
 //! "Merge" leaf entry inside the Offspring root flyout.
 //!
 //! Sibling of the preset rows. Hides itself via `ECS_HIDDEN` when fewer
-//! than two items are selected or when the Merge tool is toggled off in
-//! settings — single-file right-clicks stay uncluttered and users who
-//! haven't enabled the tool never see it.
+//! than two items are selected, when all of them are stills, or when the
+//! Merge tool is toggled off in settings — single-file right-clicks stay
+//! uncluttered and users who haven't enabled the tool never see it.
 //!
 //! Unlike the preset children this is a LEAF: no sub-flyout, no preset
 //! picker. Clicking it spawns `offspring.exe merge <files>` directly,
@@ -17,7 +17,9 @@ use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::*;
 
 use crate::launch;
-use crate::presets::{load_settings, read_exe_path};
+use crate::menu_rules::Entry;
+use crate::presets::read_exe_path;
+use crate::selection;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -49,25 +51,8 @@ impl IExplorerCommand_Impl for MergeCommand_Impl {
         Ok(GUID::zeroed())
     }
 
-    /// Hide unless at least two files are selected AND the user has
-    /// turned the Merge tool on. `ECS_HIDDEN` removes the entry from
-    /// the flyout entirely — contrast with `ECS_DISABLED` which would
-    /// leave a greyed-out row.
-    ///
-    /// `items: None` is treated as permissive — see `grayscale.rs`
-    /// for the Win11 nested-sub-flyout quirk that necessitates this.
-    /// Invoke validates the real count and emits a clear error if a
-    /// user clicks Merge with only one file selected.
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        let enabled = load_settings().tools.merge.enabled;
-        if !enabled {
-            return Ok(ECS_HIDDEN.0 as u32);
-        }
-        let count_ok = match items {
-            Some(arr) => unsafe { arr.GetCount().ok().unwrap_or(2) >= 2 },
-            None => true,
-        };
-        if count_ok { Ok(ECS_ENABLED.0 as u32) } else { Ok(ECS_HIDDEN.0 as u32) }
+        selection::tool_state(items, Entry::Merge, |t| t.merge.enabled)
     }
 
     fn Invoke(&self, items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {
