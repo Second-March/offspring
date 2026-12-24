@@ -17,7 +17,7 @@ pub struct Preset {
     pub enabled: bool,
     #[serde(default)]
     pub icon: Option<String>,
-    /// `gif`, `mp4`, `prores` or `image`. Kept as text so that a format
+    /// `gif`, `mp4`, `webm`, `prores`, `image` or `audio`. Kept as text so that a format
     /// this DLL doesn't know yet can't fail the parse and empty the menu.
     #[serde(default)]
     pub format: String,
@@ -53,8 +53,6 @@ pub struct ToolsSettings {
     pub compare: CompareTool,
     #[serde(default)]
     pub overlay: OverlayTool,
-    #[serde(default)]
-    pub trim: TrimTool,
     #[serde(default)]
     pub invert: InvertTool,
     #[serde(default)]
@@ -122,17 +120,6 @@ pub struct OverlayTool {
 impl Default for OverlayTool {
     fn default() -> Self {
         Self { enabled: false }
-    }
-}
-
-#[derive(Deserialize, Clone, Debug)]
-pub struct TrimTool {
-    pub enabled: bool,
-}
-
-impl Default for TrimTool {
-    fn default() -> Self {
-        Self { enabled: true }
     }
 }
 

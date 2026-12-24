@@ -17,7 +17,6 @@ use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::*;
 
 use crate::child::ChildCommand;
-use crate::menu_rules::Entry;
 use crate::presets::{load_presets, read_exe_path};
 use crate::selection;
 use crate::sub_enum::SubEnum;
@@ -63,7 +62,7 @@ impl IExplorerCommand_Impl for PresetsRootCommand_Impl {
     }
 
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        selection::state(items, Entry::Any)
+        selection::presets_root_state(items)
     }
 
     fn Invoke(&self, _items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

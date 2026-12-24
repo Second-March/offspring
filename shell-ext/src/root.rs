@@ -16,14 +16,12 @@ use crate::grayscale::GrayscaleCommand;
 use crate::invert::InvertCommand;
 use crate::make_square::MakeSquareCommand;
 use crate::merge::MergeCommand;
-use crate::menu_rules::Entry;
 use crate::modify::ModifyCommand;
 use crate::overlay::OverlayCommand;
 use crate::presets::{load_presets, read_exe_path};
 use crate::selection;
 use crate::settings::SettingsCommand;
 use crate::sub_enum::SubEnum;
-use crate::trim::TrimCommand;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -34,7 +32,7 @@ impl RootCommand {
         Self
     }
 
-    /// Flat list at level 1: enabled presets, Custom…, the 8 tool
+    /// Flat list at level 1: enabled presets, Custom…, the tool
     /// leaves, Settings. Per-tool `enabled` is enforced by each leaf's
     /// own `GetState` returning `ECS_HIDDEN`, so this builder doesn't
     /// pre-filter tool entries based on settings.
@@ -54,7 +52,6 @@ impl RootCommand {
         out.push(OverlayCommand::new().into());
         out.push(MergeCommand::new().into());
         out.push(CompareCommand::new().into());
-        out.push(TrimCommand::new().into());
         out.push(InvertCommand::new().into());
         out.push(MakeSquareCommand::new().into());
         out.push(ModifyCommand::new().into());
@@ -86,7 +83,7 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
     /// Shown on anything a tool or preset could work on, whichever menu
     /// layout is set: that is decided by which package is registered.
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        selection::state(items, Entry::Any)
+        selection::presets_root_state(items)
     }
 
     fn Invoke(

@@ -80,7 +80,7 @@ impl IExplorerCommand_Impl for ChildCommand_Impl {
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
         let entry = match self.action {
             Action::Preset { entry, .. } => entry,
-            Action::Custom => Entry::Any,
+            Action::Custom => Entry::Visual,
         };
         selection::state(items, entry)
     }

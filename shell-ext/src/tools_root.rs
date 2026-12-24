@@ -2,7 +2,7 @@
 //! by the `OffspringShellExt.Tools.msix` package when the user has
 //! the split-layout setting on.
 //!
-//! Sibling of `PresetsRootCommand`. Lists the 8 tool entries plus a
+//! Sibling of `PresetsRootCommand`. Lists the tool entries plus a
 //! trailing Settings command (mirrors classic-menu's `zz_settings`
 //! anchor at the bottom of the Tools flyout). Children sit at depth 1
 //! from this command's perspective, the same depth that works
@@ -30,7 +30,6 @@ use crate::presets::read_exe_path;
 use crate::selection;
 use crate::settings::SettingsCommand;
 use crate::sub_enum::SubEnum;
-use crate::trim::TrimCommand;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -47,7 +46,6 @@ impl ToolsRootCommand {
             OverlayCommand::new().into(),
             MergeCommand::new().into(),
             CompareCommand::new().into(),
-            TrimCommand::new().into(),
             InvertCommand::new().into(),
             MakeSquareCommand::new().into(),
             ModifyCommand::new().into(),
@@ -77,7 +75,7 @@ impl IExplorerCommand_Impl for ToolsRootCommand_Impl {
     }
 
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        selection::state(items, Entry::Any)
+        selection::state(items, Entry::Visual)
     }
 
     fn Invoke(&self, _items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

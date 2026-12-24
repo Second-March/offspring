@@ -181,10 +181,6 @@ pub fn spawn_overlay(files: &[PathBuf]) {
     spawn(&["overlay"], files);
 }
 
-pub fn spawn_trim(files: &[PathBuf]) {
-    spawn(&["trim"], files);
-}
-
 pub fn spawn_invert(files: &[PathBuf]) {
     spawn(&["invert"], files);
 }

@@ -4,7 +4,8 @@
 //! [`Selection::allows`] directly; the app compiles this same file (see
 //! `src-tauri/src/integration/mod.rs`) and turns the answers into the
 //! registry filters of the classic menu. It has to stay free of anything
-//! beyond `std` for that to work.
+//! beyond `std` for that to work. The macOS picker has its own copy of
+//! the rules in `src/routes/pick/+page.svelte`.
 //!
 //! The rules mirror what the encoder refuses to do, so an entry is hidden
 //! only when picking it could do nothing but report an error. Anything we
@@ -13,9 +14,8 @@
 use std::path::Path;
 
 /// Stills, as far as the encoder is concerned: `ffmpeg::is_image_path`.
-/// Everything else goes down its video path.
 pub const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "avif", "bmp", "tif", "tiff", "exr",
+    "png", "jpg", "jpeg", "webp", "avif", "bmp", "tif", "tiff", "exr", "heic", "heif",
 ];
 
 /// Stills that can be frames of a numbered sequence:
@@ -24,19 +24,23 @@ pub const SEQUENCE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "exr", "tif", "tiff", "bmp", "webp",
 ];
 
-/// Anything with a timeline, GIFs included.
 pub const VIDEO_EXTS: &[&str] = &[
     "mp4", "m4v", "mov", "qt", "avi", "divx", "mkv", "webm", "wmv", "asf", "flv", "f4v",
     "mpg", "mpeg", "mpe", "m1v", "m2v", "mpv", "ts", "mts", "m2ts", "m2t", "tod", "mod",
     "mxf", "vob", "ogv", "ogm", "3gp", "3g2", "dv", "rm", "rmvb", "wtv", "insv", "lrv",
     "mjpg", "mjpeg", "nut", "y4m", "ivf", "h264", "264", "h265", "265", "hevc",
-    "gif", "apng",
+];
+
+/// Moving pictures that never have sound.
+pub const GIF_EXTS: &[&str] = &["gif", "apng"];
+
+pub const AUDIO_EXTS: &[&str] = &[
+    "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aif", "aiff",
 ];
 
 /// Files Offspring has no business appearing on. Only list a type here if
-/// ffmpeg certainly can't use it: everything missing from all three lists
-/// keeps the full menu. Audio is missing on purpose, because an MP4
-/// preset does convert it.
+/// ffmpeg certainly can't use it: everything missing from all the lists
+/// keeps the full menu.
 pub const NON_MEDIA_EXTS: &[&str] = &[
     // Documents
     "doc", "docx", "docm", "dot", "dotx", "rtf", "odt", "pdf", "txt", "md", "log", "tex",
@@ -62,6 +66,8 @@ pub const NON_MEDIA_EXTS: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Video,
+    Gif,
+    Audio,
     /// A still on its own.
     Still,
     /// A still whose name ends in enough digits to be part of a sequence.
@@ -95,6 +101,10 @@ impl FileKind {
             }
         } else if on(VIDEO_EXTS) {
             FileKind::Video
+        } else if on(GIF_EXTS) {
+            FileKind::Gif
+        } else if on(AUDIO_EXTS) {
+            FileKind::Audio
         } else if on(NON_MEDIA_EXTS) {
             FileKind::NonMedia
         } else {
@@ -106,26 +116,29 @@ impl FileKind {
 /// What a menu entry does, in as much detail as its visibility needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    /// Works on every file we can read at all: Custom, Greyscale, Overlay,
-    /// Modify and the "Offspring" entries themselves.
-    Any,
-    /// Writes something with a timeline: a GIF, MP4 or ProRes preset.
+    /// Works on anything with a picture: Custom, Greyscale, Overlay and
+    /// Modify.
+    Visual,
+    /// Writes a moving picture: a GIF, MP4, WebM or ProRes preset.
     Timeline,
     /// Only takes stills: image presets, Invert and Make Square.
     Stills,
-    Trim,
+    /// Writes sound: an audio preset.
+    Audio,
     Merge,
     Compare,
 }
 
 impl Entry {
     /// `format` is `Preset.format` as spelled in presets.json. One we
-    /// don't know (a file written by a newer version) is never hidden.
+    /// don't know (a file written by a newer version) shows on anything
+    /// with a picture.
     pub fn for_preset(format: &str) -> Entry {
         match format {
-            "gif" | "mp4" | "prores" => Entry::Timeline,
+            "gif" | "mp4" | "webm" | "prores" => Entry::Timeline,
             "image" => Entry::Stills,
-            _ => Entry::Any,
+            "audio" => Entry::Audio,
+            _ => Entry::Visual,
         }
     }
 }
@@ -134,9 +147,10 @@ impl Entry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     video: usize,
+    gif: usize,
+    audio: usize,
     still: usize,
     frame: usize,
-    non_media: usize,
     unknown: usize,
 }
 
@@ -146,9 +160,11 @@ impl FromIterator<FileKind> for Selection {
         for kind in kinds {
             match kind {
                 FileKind::Video => s.video += 1,
+                FileKind::Gif => s.gif += 1,
+                FileKind::Audio => s.audio += 1,
                 FileKind::Still => s.still += 1,
                 FileKind::Frame => s.frame += 1,
-                FileKind::NonMedia => s.non_media += 1,
+                FileKind::NonMedia => {}
                 FileKind::Unknown => s.unknown += 1,
             }
         }
@@ -159,20 +175,19 @@ impl FromIterator<FileKind> for Selection {
 impl Selection {
     /// Can `entry` work on at least one of the selected files?
     ///
-    /// Merge needs a file with a timeline and, like Compare, a second one
+    /// Merge needs something that moves and, like Compare, a second file
     /// to go with it.
     pub fn allows(&self, entry: Entry) -> bool {
-        let usable = self.video + self.still + self.frame + self.unknown;
-        let has_timeline = self.video + self.unknown > 0;
-        usable > 0
-            && match entry {
-                Entry::Any => true,
-                Entry::Timeline => has_timeline || self.frame > 0,
-                Entry::Stills => usable > self.video,
-                Entry::Trim => has_timeline,
-                Entry::Merge => usable >= 2 && has_timeline,
-                Entry::Compare => usable >= 2,
-            }
+        let moving = self.video + self.gif + self.unknown;
+        let stills = self.still + self.frame;
+        match entry {
+            Entry::Visual => moving + stills > 0,
+            Entry::Timeline => moving + self.frame > 0,
+            Entry::Stills => stills + self.unknown > 0,
+            Entry::Audio => self.audio + self.video + self.unknown > 0,
+            Entry::Merge => moving > 0 && moving + stills >= 2,
+            Entry::Compare => moving + stills >= 2,
+        }
     }
 }
 
@@ -181,10 +196,10 @@ mod tests {
     use super::*;
 
     const ALL: [Entry; 6] = [
-        Entry::Any,
+        Entry::Visual,
         Entry::Timeline,
         Entry::Stills,
-        Entry::Trim,
+        Entry::Audio,
         Entry::Merge,
         Entry::Compare,
     ];
@@ -198,11 +213,15 @@ mod tests {
     #[test]
     fn single_files_get_what_works_on_them() {
         use Entry::*;
-        for f in ["clip.mp4", "CLIP.MOV", "anim.gif"] {
-            assert_eq!(shown(&[f]), [Any, Timeline, Trim], "{f}");
+        for f in ["clip.mp4", "CLIP.MOV"] {
+            assert_eq!(shown(&[f]), [Visual, Timeline, Audio], "{f}");
         }
-        assert_eq!(shown(&["photo.png"]), [Any, Stills]);
-        assert_eq!(shown(&["shot_0001.png"]), [Any, Timeline, Stills]);
+        assert_eq!(shown(&["anim.gif"]), [Visual, Timeline]);
+        for f in ["photo.png", "IMG_0001.HEIC"] {
+            assert_eq!(shown(&[f]), [Visual, Stills], "{f}");
+        }
+        assert_eq!(shown(&["shot_0001.png"]), [Visual, Timeline, Stills]);
+        assert_eq!(shown(&["song.mp3"]), [Audio]);
         for f in ["notes.docx", "data.zip", "setup.EXE", r"C:\a.b\notes.pdf"] {
             assert!(shown(&[f]).is_empty(), "{f}");
         }
@@ -211,8 +230,8 @@ mod tests {
     #[test]
     fn unrecognised_files_keep_everything_one_file_can_use() {
         use Entry::*;
-        for f in ["odd.xyz", "no_extension", "song.mp3", r"C:\a.png\file"] {
-            assert_eq!(shown(&[f]), [Any, Timeline, Stills, Trim], "{f}");
+        for f in ["odd.xyz", "no_extension", r"C:\a.png\file"] {
+            assert_eq!(shown(&[f]), [Visual, Timeline, Stills, Audio], "{f}");
         }
         assert_eq!(shown(&["odd.xyz", "odd.xyz"]), ALL);
     }
@@ -220,8 +239,10 @@ mod tests {
     #[test]
     fn several_files_of_one_kind() {
         use Entry::*;
-        assert_eq!(shown(&["a.mp4", "b.gif"]), [Any, Timeline, Trim, Merge, Compare]);
-        assert_eq!(shown(&["a.png", "b.jpg"]), [Any, Stills, Compare]);
+        assert_eq!(shown(&["a.mp4", "b.mov"]), [Visual, Timeline, Audio, Merge, Compare]);
+        assert_eq!(shown(&["a.gif", "b.gif"]), [Visual, Timeline, Merge, Compare]);
+        assert_eq!(shown(&["a.png", "b.jpg"]), [Visual, Stills, Compare]);
+        assert_eq!(shown(&["a.mp3", "b.wav"]), [Audio]);
         assert!(shown(&["a.docx", "b.zip"]).is_empty());
     }
 
@@ -229,8 +250,9 @@ mod tests {
     fn mixed_selections_show_what_works_on_at_least_one_file() {
         assert_eq!(shown(&["a.mp4", "b.png"]), ALL);
         assert_eq!(shown(&["b.png", "a.mp4"]), ALL);
-        // A document next to a clip adds nothing, and isn't a second file
-        // to merge or compare with.
+        // Neither a document nor a song is a second file to merge or
+        // compare with.
+        assert_eq!(shown(&["a.mp3", "b.mp4"]), shown(&["b.mp4"]));
         assert_eq!(shown(&["a.docx", "b.mp4"]), shown(&["b.mp4"]));
         assert_eq!(shown(&["a.docx", "b.png"]), shown(&["b.png"]));
     }
@@ -253,21 +275,33 @@ mod tests {
         // Zero would otherwise make every still a frame.
         assert_eq!(kind("shot.png", Some(0)), FileKind::Still);
         assert_eq!(kind("shot_0001.png", None), FileKind::Still);
-        // The sequence reader has no AVIF.
+        // The sequence reader takes neither AVIF nor iPhone photos.
         assert_eq!(kind("shot_0001.avif", Some(4)), FileKind::Still);
+        assert_eq!(kind("IMG_0001.HEIC", Some(4)), FileKind::Still);
     }
 
     #[test]
     fn presets_are_told_apart_by_format() {
-        assert_eq!(Entry::for_preset("prores"), Entry::Timeline);
-        assert_eq!(Entry::for_preset("image"), Entry::Stills);
-        assert_eq!(Entry::for_preset(""), Entry::Any);
+        for (format, entry) in [
+            ("gif", Entry::Timeline),
+            ("mp4", Entry::Timeline),
+            ("webm", Entry::Timeline),
+            ("prores", Entry::Timeline),
+            ("image", Entry::Stills),
+            ("audio", Entry::Audio),
+            ("", Entry::Visual),
+        ] {
+            assert_eq!(Entry::for_preset(format), entry, "{format}");
+        }
     }
 
     #[test]
     fn no_extension_is_on_two_lists_or_misspelled() {
-        let mut all: Vec<&str> = [IMAGE_EXTS, VIDEO_EXTS, NON_MEDIA_EXTS].concat();
-        assert!(all.iter().all(|e| e.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))));
+        let mut all: Vec<&str> =
+            [IMAGE_EXTS, VIDEO_EXTS, GIF_EXTS, AUDIO_EXTS, NON_MEDIA_EXTS].concat();
+        assert!(all
+            .iter()
+            .all(|e| e.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))));
         assert!(SEQUENCE_EXTS.iter().all(|e| IMAGE_EXTS.contains(e)));
         let count = all.len();
         all.sort_unstable();

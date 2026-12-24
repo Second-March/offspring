@@ -45,7 +45,7 @@ impl IExplorerCommand_Impl for OverlayCommand_Impl {
     }
 
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        selection::tool_state(items, Entry::Any, |t| t.overlay.enabled)
+        selection::tool_state(items, Entry::Visual, |t| t.overlay.enabled)
     }
 
     fn Invoke(&self, items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

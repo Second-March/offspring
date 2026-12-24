@@ -1,9 +1,8 @@
 //! "Modify..." leaf entry inside the Offspring root flyout.
 //!
-//! Mirror of `TrimCommand` — opens the Crop mini dialog rather than
-//! kicking off an encode directly. Visible whenever ≥1 image or
-//! video is selected and the tool is enabled in settings; the dialog itself
-//! shows the preview and gathers the crop rectangle from the user.
+//! Opens the Modify window (crop, turn, trim and more) rather than
+//! kicking off an encode directly. Visible whenever ≥1 image or video is
+//! selected and the tool is enabled in settings.
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -46,7 +45,7 @@ impl IExplorerCommand_Impl for ModifyCommand_Impl {
     }
 
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        selection::tool_state(items, Entry::Any, |t| t.modify.enabled)
+        selection::tool_state(items, Entry::Visual, |t| t.modify.enabled)
     }
 
     fn Invoke(&self, items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

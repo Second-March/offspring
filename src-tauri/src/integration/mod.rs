@@ -40,6 +40,7 @@ pub mod context_menu;
 // small, so it owns the file and the app compiles it in from there.
 #[cfg(windows)]
 #[path = "../../../shell-ext/src/menu_rules.rs"]
+#[allow(dead_code)] // classifying file names is only needed over there
 mod menu_rules;
 #[cfg(windows)]
 pub mod modern_menu;

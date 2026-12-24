@@ -21,7 +21,7 @@
 //!   MUIVerb          = "<label>"
 //!   MultiSelectModel = "Player"
 //!   Icon             = "<icon>" (preset verbs only, if set)
-//!   AppliesTo        = <files the entry works on> (one-file flyouts only)
+//!   AppliesTo        = <files the entry works on>
 //!   \command
 //!     (Default) = "\"<exe>\" <subcommand> [--id <preset.id>] \"%1\""
 //! ```
@@ -44,8 +44,9 @@
 //!   * Inside a flyout `AppliesTo` works, but `MultiSelectModel` doesn't
 //!     hide anything.
 //!
-//! So the one-file flyouts are filtered exactly, and the ones for several
-//! files list everything, because the files we can't see might need it.
+//! So the one-file flyouts are filtered exactly. The ones for several files
+//! list everything, because the files we can't see might need it, unless a
+//! song or a document was clicked (see `presumed_selection`).
 //!
 //! Every action verb (presets, merge, compare, grayscale, overlay,
 //! custom) carries `MultiSelectModel=Player` so Explorer batches all
@@ -71,7 +72,8 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 use super::menu_rules::{
-    Entry, FileKind, Selection, IMAGE_EXTS, NON_MEDIA_EXTS, SEQUENCE_EXTS, VIDEO_EXTS,
+    Entry, FileKind, Selection, AUDIO_EXTS, GIF_EXTS, IMAGE_EXTS, NON_MEDIA_EXTS, SEQUENCE_EXTS,
+    VIDEO_EXTS,
 };
 use crate::presets::{Format, Preset, Settings};
 
@@ -216,9 +218,20 @@ pub fn sync(presets: &[Preset], settings: &Settings) -> Result<()> {
 const CLASSES: &str = r"Software\Classes";
 
 fn write_menus(classes: &RegKey, exe: &str, presets: &[Preset], settings: &Settings) -> Result<()> {
+    let sequence = &settings.tools.sequence;
+    let digits = sequence.enabled.then_some(sequence.min_digits);
+    write_entry(
+        classes, exe, ROOT_VERB_PRESETS, "Presets", SUB_KEY_NAME_PRESETS, &preset_rows(presets), digits,
+    )?;
+    write_entry(
+        classes, exe, ROOT_VERB_TOOLS, "Tools", SUB_KEY_NAME_TOOLS, &tool_rows(settings), digits,
+    )
+}
+
+fn preset_rows(presets: &[Preset]) -> Vec<Row> {
     // Preset verbs, zero-padded so Explorer's alphanumeric sort
     // preserves the user's preset order from the app.
-    let mut preset_rows: Vec<Row> = presets
+    let mut rows: Vec<Row> = presets
         .iter()
         .filter(|p| p.enabled)
         .enumerate()
@@ -227,36 +240,42 @@ fn write_menus(classes: &RegKey, exe: &str, presets: &[Preset], settings: &Setti
             label: preset.name.clone(),
             icon: preset.icon.clone().filter(|s| !s.is_empty()),
             args: format!("preset --id {} \"%1\"", preset.id),
-            entry: match preset.format {
-                Format::Gif | Format::Mp4 | Format::ProRes => Entry::Timeline,
-                Format::Image => Entry::Stills,
-            },
+            entry: entry_for(&preset.format),
         })
         .collect();
     // Trailing "Custom..." inside the Presets flyout. 99_ keeps it at
     // the bottom even with many user presets.
-    preset_rows.push(Row {
+    rows.push(Row {
         key: "99_custom".into(),
         label: "Custom...".into(),
         icon: None,
         args: "custom \"%1\"".into(),
-        entry: Entry::Any,
+        entry: Entry::Visual,
     });
+    rows
+}
 
+/// Goes by the format's spelling in presets.json, like the shell
+/// extension, so there is one list of formats to keep up to date.
+fn entry_for(format: &Format) -> Entry {
+    let spelling = serde_json::to_value(format).unwrap_or_default();
+    Entry::for_preset(spelling.as_str().unwrap_or_default())
+}
+
+fn tool_rows(settings: &Settings) -> Vec<Row> {
     // Tool entries. Order here = order in the flyout. The boolean is
     // the per-tool enabled flag; disabled tools are skipped (not
     // hidden via ECS_HIDDEN — that's a modern-menu concept; classic
     // menu just doesn't write them).
     let tools = &settings.tools;
-    let mut tool_rows: Vec<Row> = [
-        (tools.grayscale.enabled,   "Greyscale",   "grayscale",   Entry::Any),
-        (tools.overlay.enabled,     "Overlay",     "overlay",     Entry::Any),
+    let mut rows: Vec<Row> = [
+        (tools.grayscale.enabled,   "Greyscale",   "grayscale",   Entry::Visual),
+        (tools.overlay.enabled,     "Overlay",     "overlay",     Entry::Visual),
         (tools.merge.enabled,       "Merge",       "merge",       Entry::Merge),
         (tools.compare.enabled,     "Compare",     "compare",     Entry::Compare),
-        (tools.trim.enabled,        "Trim...",     "trim",        Entry::Trim),
         (tools.invert.enabled,      "Invert",      "invert",      Entry::Stills),
         (tools.make_square.enabled, "Make Square", "make-square", Entry::Stills),
-        (tools.modify.enabled,      "Modify...",   "modify",      Entry::Any),
+        (tools.modify.enabled,      "Modify...",   "modify",      Entry::Visual),
     ]
     .into_iter()
     .filter(|(enabled, ..)| *enabled)
@@ -272,46 +291,68 @@ fn write_menus(classes: &RegKey, exe: &str, presets: &[Preset], settings: &Setti
     // "Offspring settings" anchored at the end of the Tools flyout.
     // `zz_` sorts after `01_..09_` numeric keys. No `%1` arg because
     // the Settings command opens the main UI regardless of selection.
-    tool_rows.push(Row {
+    rows.push(Row {
         key: "zz_settings".into(),
         label: format!("{BRAND} settings"),
         icon: None,
         args: "settings".into(),
-        entry: Entry::Any,
+        entry: Entry::Visual,
     });
+    rows
+}
 
-    let sequence = &tools.sequence;
-    let digits = sequence.enabled.then_some(sequence.min_digits);
-    for (verb, label, sub_key, rows) in [
-        (ROOT_VERB_PRESETS, "Presets", SUB_KEY_NAME_PRESETS, &preset_rows),
-        (ROOT_VERB_TOOLS, "Tools", SUB_KEY_NAME_TOOLS, &tool_rows),
-    ] {
-        for several in [false, true] {
-            let level = if several { "AllFilesystemObjects" } else { "*" };
-            let sub_key = format!("{sub_key}{}", if several { SEVERAL } else { "" });
+/// Write a top-level entry and its flyout, once for one file and once for
+/// several.
+fn write_entry(
+    classes: &RegKey,
+    exe: &str,
+    verb: &str,
+    label: &str,
+    sub_key: &str,
+    rows: &[Row],
+    sequence_digits: Option<u32>,
+) -> Result<()> {
+    for several in [false, true] {
+        let level = if several { "AllFilesystemObjects" } else { "*" };
+        let sub_key = format!("{sub_key}{}", if several { SEVERAL } else { "" });
 
-            let path = format!(r"{level}\shell\{verb}");
-            let (root, _) = classes
-                .create_subkey(&path)
-                .with_context(|| format!("creating {path}"))?;
-            root.set_value("MUIVerb", &format!("{BRAND} {label}"))?;
-            root.set_value("Icon", &format!("{exe},0"))?;
-            root.set_value("MultiSelectModel", &if several { "Player" } else { "Single" })?;
-            root.set_value("AppliesTo", &media_filter())?;
-            root.set_value("ExtendedSubCommandsKey", &sub_key)?;
+        // The entry shows wherever one of its rows does.
+        let row_shows = |row: &Row, clicked| presumed_selection(clicked, several).allows(row.entry);
+        let entry_shows = |clicked| rows.iter().any(|row| row_shows(row, clicked));
+        let mut filter = vec![r#"System.ItemType:<>"Directory""#.to_string()];
+        filter.extend(filter_out(|clicked| !entry_shows(clicked), sequence_digits));
 
-            // An unrecognised file is allowed everything its number
-            // permits, which here leaves out Merge and Compare for one.
-            let unknown: Selection = vec![FileKind::Unknown; 1 + several as usize]
-                .into_iter()
-                .collect();
-            for row in rows.iter().filter(|r| unknown.allows(r.entry)) {
-                let filter = if several { None } else { one_file_filter(row.entry, digits) };
-                write_row(classes, &sub_key, row, filter, exe)?;
-            }
+        let path = format!(r"{level}\shell\{verb}");
+        let (root, _) = classes
+            .create_subkey(&path)
+            .with_context(|| format!("creating {path}"))?;
+        root.set_value("MUIVerb", &format!("{BRAND} {label}"))?;
+        root.set_value("Icon", &format!("{exe},0"))?;
+        root.set_value("MultiSelectModel", &if several { "Player" } else { "Single" })?;
+        root.set_value("AppliesTo", &filter.join(" AND "))?;
+        root.set_value("ExtendedSubCommandsKey", &sub_key)?;
+
+        // Unrecognised files have no extension to filter by, but they get
+        // whatever their number permits. A row that isn't even for them
+        // (Merge and Compare, given one file) is left out altogether.
+        for row in rows.iter().filter(|row| row_shows(row, FileKind::Unknown)) {
+            let hidden = |clicked| entry_shows(clicked) && !row_shows(row, clicked);
+            write_row(classes, &sub_key, row, filter_out(hidden, sequence_digits), exe)?;
         }
     }
     Ok(())
+}
+
+/// What to assume is selected when all we get to see is the clicked file.
+/// The others could be anything, so they count as unrecognised. Songs and
+/// documents are the exception: they are mostly selected among their own,
+/// and assuming otherwise would list every tool for a whole album.
+fn presumed_selection(clicked: FileKind, several: bool) -> Selection {
+    let other = match clicked {
+        FileKind::Audio | FileKind::NonMedia => clicked,
+        _ => FileKind::Unknown,
+    };
+    std::iter::once(clicked).chain(several.then_some(other)).collect()
 }
 
 /// Write a leaf verb into a flyout. MultiSelectModel=Player tells
@@ -347,31 +388,33 @@ fn write_row(
     Ok(())
 }
 
-/// `AppliesTo` for the top-level entries: anything but files known to be
-/// no use to us, and folders.
-fn media_filter() -> String {
-    format!(
-        r#"NOT {} AND System.ItemType:<>"Directory""#,
-        extension_is(NON_MEDIA_EXTS)
-    )
-}
-
-/// `AppliesTo` for a row shown on a single file, or `None` if it works on
-/// everything the top-level entry is shown for.
-fn one_file_filter(entry: Entry, sequence_digits: Option<u32>) -> Option<String> {
-    let works_on = |kind| Selection::from_iter([kind]).allows(entry);
+/// `AppliesTo` that turns away the kinds of files `hidden` says yes to, or
+/// `None` if there are none.
+fn filter_out(hidden: impl Fn(FileKind) -> bool, sequence_digits: Option<u32>) -> Option<String> {
+    let mut exts: Vec<&str> = [
+        (FileKind::Video, VIDEO_EXTS),
+        (FileKind::Gif, GIF_EXTS),
+        (FileKind::Audio, AUDIO_EXTS),
+        (FileKind::NonMedia, NON_MEDIA_EXTS),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| hidden(*kind))
+    .flat_map(|(_, exts)| exts)
+    .copied()
+    .collect();
     let mut conditions = Vec::new();
-    if !works_on(FileKind::Video) {
-        conditions.push(format!("NOT {}", extension_is(VIDEO_EXTS)));
+    if hidden(FileKind::Still) {
+        match sequence_digits {
+            Some(digits) if !hidden(FileKind::Frame) => conditions.push(format!(
+                "((NOT {}) OR ({}))",
+                extension_is(IMAGE_EXTS),
+                is_frame(digits)
+            )),
+            _ => exts.extend(IMAGE_EXTS),
+        }
     }
-    if !works_on(FileKind::Still) {
-        let not_an_image = format!("NOT {}", extension_is(IMAGE_EXTS));
-        conditions.push(match sequence_digits {
-            Some(digits) if works_on(FileKind::Frame) => {
-                format!("(({not_an_image}) OR ({}))", is_frame(digits))
-            }
-            _ => not_an_image,
-        });
+    if !exts.is_empty() {
+        conditions.push(format!("NOT {}", extension_is(&exts)));
     }
     (!conditions.is_empty()).then(|| conditions.join(" AND "))
 }
@@ -583,21 +626,70 @@ mod tests {
     }
 
     #[test]
-    fn filters_follow_the_rules() {
-        let filter = |entry| one_file_filter(entry, Some(2));
-        assert_eq!(filter(Entry::Any), None);
-        let no_video = filter(Entry::Stills).unwrap();
-        assert!(no_video.starts_with("NOT (") && no_video.contains(":=.mp4") && !no_video.contains(":=.png"));
-        let no_still = filter(Entry::Trim).unwrap();
-        assert!(no_still.starts_with("NOT (") && no_still.contains(":=.png") && !no_still.contains("FileName"));
+    fn rows_are_filtered_by_what_they_work_on() {
+        let c = written("filters");
+        let filter = |sub_key: &str, key: &str| {
+            assert!(c.rows(sub_key).iter().any(|r| r == key), "{key}");
+            c.value(&format!(r"{sub_key}\shell\{key}"), "AppliesTo")
+        };
+        // Nothing to filter for a tool that takes whatever gets this far.
+        assert_eq!(filter(SUB_KEY_NAME_TOOLS, "01_grayscale"), None);
+        let invert = c.rows(SUB_KEY_NAME_TOOLS).into_iter().find(|r| r.ends_with("_invert")).unwrap();
+        let invert = filter(SUB_KEY_NAME_TOOLS, &invert).unwrap();
+        assert!(invert.starts_with("NOT ("));
+        assert!(invert.contains(":=.mp4") && invert.contains(":=.gif") && !invert.contains(":=.png"));
 
-        // Stills are let through again if they look like frames.
-        let timeline = filter(Entry::Timeline).unwrap();
-        assert!(timeline.contains(r#"System.FileName:~"*7.????""#));
-        assert!(timeline.contains(r#"System.FileName:~"*7?.????""#));
-        assert!(!timeline.contains(r#""*7??.????""#));
+        // Stills are let through to a GIF preset if they look like frames.
+        let hidden = |kind| kind == FileKind::Still;
+        let frames = filter_out(hidden, Some(2)).unwrap();
+        assert!(frames.contains(r#"System.FileName:~"*7.????""#));
+        assert!(frames.contains(r#"System.FileName:~"*7?.????""#));
+        assert!(!frames.contains(r#""*7??.????""#));
         // With sequences off there are no frames to let through.
-        assert_eq!(one_file_filter(Entry::Timeline, None), Some(no_still));
+        assert_eq!(filter_out(hidden, None), Some(format!("NOT {}", extension_is(IMAGE_EXTS))));
+        assert_eq!(filter_out(|_| false, Some(4)), None);
+    }
+
+    #[test]
+    fn songs_only_get_an_entry_with_an_audio_preset_in_it() {
+        let c = written("audio");
+        let shows_on_songs = |c: &Classes, level: &str, verb: &str| {
+            let filter = c.value(&format!(r"{level}\shell\{verb}"), "AppliesTo").unwrap();
+            assert!(filter.contains(":=.docx"));
+            !filter.contains(":=.mp3")
+        };
+        for level in ["*", "AllFilesystemObjects"] {
+            assert!(!shows_on_songs(&c, level, ROOT_VERB_TOOLS));
+        }
+
+        let row = |key: &str, entry| Row {
+            key: key.into(),
+            label: key.into(),
+            icon: None,
+            args: "x \"%1\"".into(),
+            entry,
+        };
+        let rows = [row("01_mp3", Entry::Audio), row("02_mp4", Entry::Timeline)];
+        for (n, expected) in [(1, true), (0, false)] {
+            let c = Classes::new(&format!("audio{n}"));
+            let rows = &rows[1 - n..];
+            write_entry(&c.0, "o.exe", "V", "Presets", "Sub", rows, Some(4)).unwrap();
+            for (level, sub_key) in [("*", "Sub".to_string()), ("AllFilesystemObjects", format!("Sub{SEVERAL}"))] {
+                assert_eq!(shows_on_songs(&c, level, "V"), expected);
+                // The video preset has to be hidden on songs by itself once
+                // the entry above it isn't.
+                let video = c.value(&format!(r"{sub_key}\shell\02_mp4"), "AppliesTo");
+                assert_eq!(video.is_some_and(|f| f.contains(":=.mp3")), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn every_preset_format_is_known_to_the_rules() {
+        assert_eq!(entry_for(&Format::Gif), Entry::Timeline);
+        assert_eq!(entry_for(&Format::Mp4), Entry::Timeline);
+        assert_eq!(entry_for(&Format::ProRes), Entry::Timeline);
+        assert_eq!(entry_for(&Format::Image), Entry::Stills);
     }
 
     /// The rules only hold as long as they describe what the encoder does.
@@ -609,7 +701,7 @@ mod tests {
         for ext in IMAGE_EXTS {
             assert!(is_image(ext), "{ext}");
         }
-        for ext in VIDEO_EXTS.iter().chain(NON_MEDIA_EXTS) {
+        for ext in [VIDEO_EXTS, GIF_EXTS, AUDIO_EXTS, NON_MEDIA_EXTS].concat() {
             assert!(!is_image(ext), "{ext}");
         }
         assert_eq!(SEQUENCE_EXTS, crate::sequence::IMAGE_EXTS);

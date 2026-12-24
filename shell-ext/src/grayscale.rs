@@ -51,7 +51,7 @@ impl IExplorerCommand_Impl for GrayscaleCommand_Impl {
     }
 
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        selection::tool_state(items, Entry::Any, |t| t.grayscale.enabled)
+        selection::tool_state(items, Entry::Visual, |t| t.grayscale.enabled)
     }
 
     fn Invoke(&self, items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {
