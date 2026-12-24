@@ -246,7 +246,11 @@ jobs:
   # =====================================================================
   macos:
     name: macOS (universal)
-    runs-on: macos-latest
+    # An Intel Mac, although the app is universal and either kind can build it:
+    # GitHub is short of Apple silicon ones. On 2026-12-24 every `macos-latest` job
+    # was cancelled after 15 minutes of waiting for a machine, two builds of 0.6.0
+    # included. Same macOS and SDK as `macos-latest`.
+    runs-on: macos-26-intel
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
@@ -275,8 +279,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             src-tauri/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: npm ci
         run: npm ci
