@@ -52,7 +52,9 @@ only if that ever becomes the slow part.
 **THE REPO VARIABLE IS THE TOGGLE, NOT THE SECRETS.** The four `ES_*` secrets
 are set on every Second March repo sharing this certificate against one
 metered plan, so "secrets exist" cannot mean "sign here". `vars.SIGN_WINDOWS`
-must be `"true"` on this repo. With it unset the credentials arrive empty,
+must be `"true"` on this repo, and on 2026-12-24 it was NOT SET: releases up to
+0.5.5 are unsigned. Look at `gh variable list` and the build log before saying
+a release is signed. With it unset the credentials arrive empty,
 which `sign-windows.mjs` reads as a clean absence and skips; a PARTIAL set
 still fails the build, because an unsigned installer published by a workflow
 that believes it signed one is the worse outcome.
@@ -83,15 +85,15 @@ answer "did this come from you" for the in-app updater; Authenticode answers
 "who are you" to Windows. They are unrelated, and the sidecar scheme is
 untouched by any of the above.
 
-### Still open
+### The Windows 11 menu packages
 
-The sparse MSIX that registers the shell extension is signed with a
-**self-signed** certificate (`MSIX_PFX_B64`), which is why the installer
-imports `OffspringShellExt.cer` into `TrustedPeople` — the one UAC-like prompt
-users meet. Signing it with the SSL.com certificate would remove that prompt
-and retire two secrets. The catch: MSIX package identity is bound to the
-signing certificate's subject, so changing `Publisher` creates a NEW package
-identity, and `installer/msix/README.md` is explicit that installing a new
-identity over a stale one wedges Explorer unless the old package is removed
-first. That needs a deliberate upgrade path in the installer, done as its own
-change and its own release.
+The three MSIX packages behind the Windows 11 menu are signed with the same
+certificate, but **once, not per release**: they hold only a manifest and icons,
+so the signed files are committed in `installer/msix/signed/` and every build
+just checks them. `sign-menu.yml` signs them, by hand, and doesn't depend on
+`SIGN_WINDOWS`. It uses SSL.com's Cloud Key Adapter because CodeSignTool doesn't
+take `.msix`. When to run it, and why `Publisher` can't simply be edited, is in
+`installer/msix/README.md`.
+
+**A development PC can't tell you whether the menu works for users.** Test it on
+a clean Windows (Windows Sandbox, or a GitHub runner).

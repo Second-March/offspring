@@ -94,10 +94,9 @@ new version up on the next `cargo build`, not from the bumper — so a
 bump-only commit leaves them stale until you build. `release.yml` builds
 before packaging, so a tagged release is always consistent.
 
-`installer/msix/AppxManifest.xml` is **not** in this list: it's a
-template whose `__VERSION__` placeholder is substituted at pack time by
-`build-msix.ps1`, from the four-numeric version `build-release.ps1`
-derives.
+`installer/msix/AppxManifest.xml` is **not** in this list: the menu packages
+have a version of their own, because they are signed once and shipped unchanged.
+See [installer/msix/README.md](../installer/msix/README.md).
 
 ## Step-by-step release
 
@@ -112,13 +111,11 @@ Each invocation:
 1. Bumps the build counter (`0.5.1` → `0.5.1-b0001` → `0.5.1-b0002`).
 2. Runs `npm run tauri build`.
 3. Builds the shell-extension DLL.
-4. Builds and signs **three** sparse MSIX packages (`OffspringShellExt.msix`,
-   `…Presets.msix`, `…Tools.msix`) with the dev cert at
-   `installer/msix/.cert/offspring-shellext.pfx`. The cert is separate
-   from the minisign signing key; this is for Windows shell-extension
-   trust, used by the modern-menu integration.
-5. Compiles the Inno Setup installer (bundles all three MSIX + the
-   shared `.cer` + the shell-ext DLL + `offspring.exe`).
+4. Checks the three signed menu packages in `installer/msix/signed/` against
+   their manifest and icons. If it says one has changed, see
+   [installer/msix/README.md](../installer/msix/README.md).
+5. Compiles the Inno Setup installer (bundles the three packages + the
+   shell-ext DLL + `offspring.exe`).
 6. Rebuilds the app with `--features studio` into `target-studio/`.
 7. Compiles the Studio installer from `offspring-studio.iss`.
 

@@ -650,9 +650,8 @@ pub struct Settings {
     #[serde(default)]
     pub sendto_enabled: Option<bool>,
     /// Whether the Windows 11 modern (top-level) right-click menu should
-    /// carry Offspring. Requires registering an MSIX sparse package with
-    /// a self-signed cert; handled by `integration::modern_menu`. Off by
-    /// default because enabling it prompts the user for cert trust.
+    /// carry Offspring. Registers an MSIX sparse package; handled by
+    /// `integration::modern_menu`. Off by default.
     #[serde(default)]
     pub modern_menu_enabled: Option<bool>,
     /// When `true`, the modern menu shows TWO top-level entries

@@ -49,17 +49,15 @@ export const saveCustomLast = (preset: Preset) => invoke<void>("save_custom_last
 
 export const syncIntegrations = () => invoke<void>("sync_integrations");
 export const restartExplorer = () => invoke<void>("restart_explorer");
-/** Manual setup path for the Win11 modern right-click menu. Imports
- *  the shipped shell-extension cert into the current user's
- *  TrustedPeople store, then registers the MSIX package(s) for the
- *  active split-layout setting. Surfaced via a Settings button so
+/** Manual setup path for the Win11 modern right-click menu. Registers
+ *  the MSIX package(s) for the active split-layout setting. Surfaced via a Settings button so
  *  users who opted out at install time, or who are a second user on
  *  a shared PC, can opt in without re-running the installer. */
 export const setupModernMenu = () => invoke<void>("setup_modern_menu");
 
 /** Returns the build variant the Rust side was compiled as.
  *  "standard" → full app with FFmpeg downloader, in-app updater, and
- *  the Win11 modern-menu cert+MSIX integration.
+ *  the Win11 modern-menu MSIX integration.
  *  "studio" → cert-free, no-outbound-network variant. The frontend
  *  hides the buttons that would call into compiled-out code paths
  *  (Download FFmpeg, Check for updates, Reinstall modern menu). */

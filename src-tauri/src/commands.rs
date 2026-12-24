@@ -238,9 +238,8 @@ pub fn restart_explorer() -> Result<(), String> {
 /// the optional modern-menu component at install time, or who are a
 /// second user on a shared PC.
 ///
-/// Imports the shipped cert into `Cert:\CurrentUser\TrustedPeople`,
-/// then registers whichever MSIX package(s) the current split-layout
-/// setting calls for. No admin rights — everything is user-scope.
+/// Registers whichever MSIX package(s) the current split-layout setting
+/// calls for. No admin rights — everything is user-scope.
 /// The frontend should call `restart_explorer` afterwards (gated on
 /// the usual confirm dialog) so the entries appear immediately.
 ///
@@ -257,7 +256,9 @@ pub fn restart_explorer() -> Result<(), String> {
 #[cfg(windows)]
 #[tauri::command]
 pub fn setup_modern_menu() -> Result<(), String> {
-    integration::modern_menu::trust_cert_user_scope().map_err(|e| e.to_string())?;
+    if cfg!(feature = "studio") {
+        return Err("Offspring Studio doesn't have the Windows 11 menu.".into());
+    }
     let presets_list = presets::load_presets().map_err(|e| e.to_string())?;
     // Not `unwrap_or_default`: these settings are written back below, so
     // a file we couldn't read would be replaced by the defaults.

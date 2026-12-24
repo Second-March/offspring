@@ -90,6 +90,8 @@ pub fn run() {
             };
             let _ = presets::save_presets(&ps);
             sync_menus(&ps);
+            #[cfg(windows)]
+            let _ = integration::modern_menu::forget_old_certificates();
             return;
         }
         Some(Command::Cleanup) => {

@@ -94,8 +94,7 @@ export interface Settings {
    *  discoverable on Windows 11. */
   sendto_enabled?: boolean | null;
   /** Surface Offspring in the Windows 11 _top-level_ right-click menu via
-   *  an MSIX sparse package. Off by default; flipping on prompts the user
-   *  to trust our self-signed cert. */
+   *  an MSIX sparse package. Off by default. */
   modern_menu_enabled?: boolean | null;
   /** When `true`, the Win11 modern menu shows TWO top-level entries
    *  ("Offspring Presets" + "Offspring Tools") instead of the default
