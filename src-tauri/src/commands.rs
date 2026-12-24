@@ -6,14 +6,16 @@ use tauri::{Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow, WebviewWin
 
 use crate::bootstrap;
 use crate::defaults;
-use crate::ffmpeg::{self, EncodeInput, ProgressEvent};
+use crate::ffmpeg::{self, EncodeInput, MediaInfo, ModifySpec, ProgressEvent};
+use crate::heic;
 use crate::integration;
 use crate::jobs;
 use crate::natural;
 use crate::paths;
 use crate::pending::{Action, PendingJob, PendingJobInfo, PendingState};
 use crate::presets::{
-    self, Format, GuidesConfig, OverlayConfig, OverlayTool, Preset, SequenceTool, Settings,
+    self, Format, GuidesConfig, ImageCodec, OverlayConfig, OverlayTool, Preset, SequenceTool,
+    Settings,
 };
 use crate::sequence;
 
@@ -543,6 +545,13 @@ struct Report {
 }
 
 impl Report {
+    fn new(window: &WebviewWindow) -> Self {
+        Self {
+            app: window.app_handle().clone(),
+            window: window.label().to_string(),
+        }
+    }
+
     fn emit<T: Serialize + Clone>(&self, event: &str, payload: T) {
         let _ = self
             .app
@@ -574,10 +583,7 @@ impl Report {
 /// (non-async) Tauri commands run on the main thread, so an ffprobe per
 /// file ahead of the spawn froze every window until the last one was done.
 fn spawn_job(window: &WebviewWindow, body: impl FnOnce(&Report) -> usize + Send + 'static) {
-    let report = Report {
-        app: window.app_handle().clone(),
-        window: window.label().to_string(),
-    };
+    let report = Report::new(window);
     let job = jobs::register(&report.window);
     std::thread::spawn(move || {
         let total = job.run(|| body(&report));
@@ -624,6 +630,7 @@ fn encode_batch<T>(
         if jobs::is_cancelled() {
             break;
         }
+        heic::forget_decoded();
         let (input, preset) = plan(item);
         let duration = input.duration_hint(ffmpeg_path);
         let result = ffmpeg::encode_file(
@@ -991,185 +998,100 @@ pub fn encode_make_square(window: WebviewWindow, files: Vec<String>) -> Result<(
     })
 }
 
-/// Modify tool: per-file rectangular crop + optional flip /
-/// reverse / overwrite. Same set of transforms is applied to every
-/// file (crop rect clamped per-file at encode time so mixed-size
-/// selections don't fail).
-///
-/// `crop_w == 0` or `crop_h == 0` means "no crop" — encoder skips
-/// the crop filter and applies only the other transforms.
+/// Modify tool: runs the changes the dialog left with this window (see
+/// [`prepare_modify`]) on every file.
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub fn encode_modify(
-    window: WebviewWindow,
-    files: Vec<String>,
-    crop_x: u32,
-    crop_y: u32,
-    crop_w: u32,
-    crop_h: u32,
-    flip_h: bool,
-    flip_v: bool,
-    reverse: bool,
-    remove_audio: bool,
-    rotate: u32,
-    trim_start_sec: f32,
-    trim_end_sec: f32,
-    speed: f32,
-    interp: String,
-    overwrite: bool,
-) -> Result<(), String> {
+pub fn encode_modify(window: WebviewWindow, files: Vec<String>) -> Result<(), String> {
+    let spec = window
+        .state::<PendingState>()
+        .for_window(window.label())
+        .and_then(|job| job.modify)
+        .filter(|spec| spec.does_something())
+        .ok_or("Nothing to change. Pick at least one option in the Modify window.")?;
     if files.is_empty() {
         return Err("Modify needs at least one file".into());
     }
-    let crop_rect = if crop_w > 0 && crop_h > 0 {
-        Some((crop_x, crop_y, crop_w, crop_h))
-    } else {
-        None
-    };
-    // Normalise rotate to one of 0/90/180/270 so the filter chain
-    // never has to defend against bogus values from the frontend.
-    let rotate = match rotate {
-        90 | 180 | 270 => rotate,
-        _ => 0,
-    };
-    let rotated = rotate != 0;
-    // Trim is "active" iff start > 0 or end < clip duration. The
-    // frontend can't know the clip duration without a probe, so it
-    // sends BOTH start and end and the backend treats start == 0 +
-    // end == 0 as "no trim". Negative values are nonsense → treated
-    // the same. We only forward Some when the value is meaningful.
-    let trim_start_opt = if trim_start_sec > 0.0 {
-        Some(trim_start_sec)
-    } else {
-        None
-    };
-    let trim_end_opt = if trim_end_sec > 0.0 {
-        Some(trim_end_sec)
-    } else {
-        None
-    };
-    let trimmed = trim_start_opt.is_some() || trim_end_opt.is_some();
-    // Speed: clamp into the range the dialog offers, then decide
-    // whether it counts as a transform. A non-finite value (the
-    // frontend sending NaN through the URL) falls back to 1.0 rather
-    // than reaching `setpts` and producing a broken filter graph.
-    let speed = if speed.is_finite() {
-        speed.clamp(ffmpeg::MIN_SPEED, ffmpeg::MAX_SPEED)
-    } else {
-        1.0
-    };
-    let interp = presets::SpeedInterp::from_wire(&interp);
-    let retimed = (speed - 1.0).abs() > 0.001;
-    // At least one transform must be active or we'd be doing a
-    // pointless re-encode of the source. "Remove audio", any
-    // non-zero rotation, and a real trim each count on their own —
-    // every one is a meaningful change the user explicitly asked
-    // for. Frontend disables the button in this case but
-    // defense-in-depth.
-    if crop_rect.is_none()
-        && !flip_h
-        && !flip_v
-        && !reverse
-        && !remove_audio
-        && !rotated
-        && !trimmed
-        && !retimed
-    {
-        return Err(
-            "Nothing to modify — pick at least one transform (crop / rotate / flip / reverse / trim / speed / remove audio).".into(),
-        );
-    }
-    let spec = ffmpeg::ModifySpec {
-        crop_rect,
-        flip_h,
-        flip_v,
-        reverse,
-        rotate,
-        remove_audio,
-        trim_start_sec: trim_start_opt,
-        trim_end_sec: trim_end_opt,
-        speed,
-        interp,
-        overwrite,
-    };
     spawn_file_loop(&window, files, move |ffmpeg_path, paths, settings, report| {
         ffmpeg::encode_modify_files(ffmpeg_path, paths, spec, settings, |ev| report.progress(ev))
     })
 }
 
-/// Probe (width, height) of a single file. Used by the Crop dialog
-/// to set up display ↔ source pixel coordinate mapping. Returns
-/// `None` when the file can't be probed; the dialog treats that as
-/// an unsupported-input error.
+/// Keep the Modify dialog's choices with its window, ahead of the dialog
+/// turning into the progress toast.
 #[tauri::command]
-pub fn probe_dimensions(path: String) -> Result<Option<(u32, u32)>, String> {
-    let (_, ffmpeg_path) = encode_env()?;
-    Ok(ffmpeg::probe_dimensions(&ffmpeg_path, Path::new(&path)))
+pub fn prepare_modify(window: WebviewWindow, spec: ModifySpec) {
+    window
+        .state::<PendingState>()
+        .update(window.label(), |job| job.modify = Some(spec));
 }
 
-/// Extract a preview frame at `time_seconds` to a JPEG in the app's
-/// temp dir, returning the path. The Crop dialog calls this when its
-/// `<video>` element fails to decode the source natively (ProRes,
-/// DNxHD, weird MKVs) — falls back to displaying the still.
+/// Size, length and streams of a file. `None` when it can't be read.
 ///
-/// The dialog keeps showing the file after this returns, so it can't be
-/// deleted here; `paths::clean_tmp_dir` sweeps old ones up at launch.
-#[tauri::command]
-pub fn extract_preview_frame(path: String, time_seconds: f64) -> Result<String, String> {
+/// `async` (here and below) moves the ffmpeg call off the main thread,
+/// which would otherwise freeze every window until it returned.
+#[tauri::command(async)]
+pub fn media_info(path: String) -> Result<Option<MediaInfo>, String> {
     let (_, ffmpeg_path) = encode_env()?;
-    let tmp_dir = paths::tmp_dir().map_err(|e| e.to_string())?;
+    let info = ffmpeg::media_info(&ffmpeg_path, Path::new(&path));
+    heic::forget_decoded();
+    Ok(info)
+}
+
+/// A scratch file for the Modify dialog's preview. The dialog keeps
+/// showing it after the command returns, so it can't be deleted here;
+/// `paths::clean_tmp_dir` sweeps old ones up at launch.
+fn preview_path(ext: &str) -> Result<PathBuf, String> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let out = tmp_dir.join(format!("preview-{}-{nonce}.jpg", std::process::id()));
-    ffmpeg::extract_preview_frame(&ffmpeg_path, Path::new(&path), time_seconds, &out)
-        .map_err(|e| e.to_string())?;
+    let dir = paths::tmp_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join(format!("preview-{}-{nonce}.{ext}", std::process::id())))
+}
+
+/// One frame of a file the webview can't show itself, as a JPEG.
+#[tauri::command(async)]
+pub fn extract_preview_frame(path: String, time_seconds: f64) -> Result<String, String> {
+    let (_, ffmpeg_path) = encode_env()?;
+    let out = preview_path("jpg")?;
+    let result = ffmpeg::extract_preview_frame(&ffmpeg_path, Path::new(&path), time_seconds, &out);
+    heic::forget_decoded();
+    result.map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
 }
 
-/// Trim tool: per-file frame-accurate trim. Strips `start_frames` from
-/// the front and `end_frames` from the back of each input, and
-/// optionally cuts the inclusive range `[remove_from, remove_to]` out
-/// of the middle. Writes `<stem>_trimmed.<ext>` next to each source.
-/// Format inherited per file; settings re-encoded at near-lossless
-/// baseline (CRF 17 / preset slow / 256k AAC for MP4, 255-color
-/// sierra2_4a-dithered palette for GIF). Audio, when present in MP4
-/// inputs, is trimmed in sync at frame-derived second boundaries.
-#[tauri::command]
-pub fn encode_trim(
-    window: WebviewWindow,
-    files: Vec<String>,
-    start_frames: u32,
-    end_frames: u32,
-    remove_from: Option<u32>,
-    remove_to: Option<u32>,
-) -> Result<(), String> {
-    if files.is_empty() {
-        return Err("Trim needs at least one file".into());
-    }
-    // Accept the middle range only when both endpoints are present and
-    // form a non-inverted span; the dialog should never send a partial
-    // range, but defaulting bad input to "no middle cut" is friendlier
-    // than erroring.
-    let remove_range: Option<(u32, u32)> = match (remove_from, remove_to) {
-        (Some(a), Some(b)) if b >= a => Some((a, b)),
-        _ => None,
-    };
-    if start_frames == 0 && end_frames == 0 && remove_range.is_none() {
-        return Err("Nothing to trim — set start/end frames or a middle range.".into());
-    }
-    spawn_file_loop(&window, files, move |ffmpeg_path, paths, settings, report| {
-        ffmpeg::encode_trim_files(
-            ffmpeg_path,
-            paths,
-            start_frames,
-            end_frames,
-            remove_range,
-            settings,
-            |ev| report.progress(ev),
-        )
-    })
+/// A small, scrubbable copy of a video the webview can't play itself.
+/// Reports `preview-progress` (0–1) to the calling window, and stops when
+/// that window closes.
+#[tauri::command(async)]
+pub fn make_preview_clip(window: WebviewWindow, path: String) -> Result<String, String> {
+    let (_, ffmpeg_path) = encode_env()?;
+    let out = preview_path("mp4")?;
+    let report = Report::new(&window);
+    jobs::register(&report.window)
+        .run(|| {
+            ffmpeg::make_preview_clip(&ffmpeg_path, Path::new(&path), &out, |ev| {
+                if let Some(p) = ev.percent {
+                    report.emit("preview-progress", p);
+                }
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    exit_if_idle(&report.app);
+    Ok(out.to_string_lossy().into_owned())
+}
+
+/// Save one frame of a video as a PNG or JPEG beside it. Returns the new
+/// file's name.
+#[tauri::command(async)]
+pub fn save_frame(path: String, frame: u64, format: ImageCodec) -> Result<String, String> {
+    let (_, ffmpeg_path) = encode_env()?;
+    let out = ffmpeg::save_frame(&ffmpeg_path, Path::new(&path), frame, format)
+        .map_err(|e| e.to_string())?;
+    Ok(out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default())
 }
 
 /// Compute a logical (x, y) that centers a `w × h` window on the cursor,
@@ -1264,7 +1186,6 @@ fn job_window<'a>(
 pub fn open_window_for(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
     match job.action {
         Action::Modify => open_modify_window(app, job),
-        Action::Trim => open_trim_window(app, job),
         Action::Custom => open_custom_window(app, job),
         Action::Pick => open_pick_window(app, job),
         // Compare: 2 files stack side by side with nothing to ask; 3+
@@ -1329,20 +1250,6 @@ fn open_custom_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result
     Ok(())
 }
 
-/// Open the Trim mini dialog. Compact — just two number fields + the
-/// file list. The window itself navigates to /progress/ once the user
-/// clicks Trim, so we don't need a separate progress-window open here.
-///
-/// The window is built invisible so the Svelte route mounts before the
-/// OS window appears (avoids a blank-frame flash). The frontend's
-/// `onMount` shows it AND performs the always-on-top → set_focus →
-/// always-on-top-off focus dance — when the shell-extension spawns
-/// offspring.exe from Explorer, Explorer keeps the foreground by
-/// default and the new dialog ends up behind it. Briefly toggling
-/// `always_on_top` bypasses Windows' focus-stealing prevention long
-/// enough for `set_focus` to actually move the foreground to us; we
-/// drop always-on-top right away so the user can later put another
-/// window over the dialog if they want to.
 /// Open the Modify mini dialog. Bigger than Trim/Custom because it
 /// has to fit a media preview plus the crop overlay UI plus the
 /// numeric inputs plus the transform toggles. Resizable so users
@@ -1398,9 +1305,7 @@ pub fn pick_run_preset(
 }
 
 /// Picker → run a tool on the supplied files, through the same routing a
-/// Windows right-click takes. The names mirror the Windows context_menu.rs
-/// entries so the macOS Services picker offers every tool the Windows
-/// shell-extension does.
+/// Windows right-click takes.
 #[tauri::command]
 pub fn pick_run_tool(
     app: tauri::AppHandle,
@@ -1409,7 +1314,6 @@ pub fn pick_run_tool(
 ) -> Result<(), String> {
     let action = match tool.as_str() {
         "modify" => Action::Modify,
-        "trim" => Action::Trim,
         "compare" => Action::Compare,
         "grayscale" => Action::Grayscale,
         "overlay" => Action::Overlay,
@@ -1454,26 +1358,6 @@ fn open_pick_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<(
     let _ = w.set_always_on_top(true);
     let _ = w.set_focus();
     let _ = w.set_always_on_top(false);
-    Ok(())
-}
-
-fn open_trim_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
-    let (pw, ph) = (440.0, 420.0);
-    // visible(true): see comment on open_progress_window for why we
-    // can't rely on a frontend-deferred show() in the Services-picker
-    // flow.
-    let mut b = job_window(app, "trim", job)
-        .title("Offspring — Trim")
-        .inner_size(pw, ph)
-        .min_inner_size(380.0, 320.0)
-        .resizable(true)
-        .focused(true)
-        .visible(true);
-    if let Some((x, y)) = position_near_cursor(app, pw, ph) {
-        b = b.position(x, y);
-    }
-    let w = b.build()?;
-    let _ = w.set_focus();
     Ok(())
 }
 

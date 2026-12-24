@@ -76,6 +76,32 @@ impl Bench {
         out.stdout[..3].try_into().unwrap()
     }
 
+    /// Run the Modify tool on one file and return what it wrote.
+    fn modify(&self, input: &Path, spec: ModifySpec) -> PathBuf {
+        let mut out = None;
+        encode_modify_files(&self.ffmpeg, &[input.to_path_buf()], spec, &Settings::default(), |e| {
+            assert_ne!(e.stage, "error", "{:?}", e.message);
+            if e.stage == "done" {
+                out = e.message.map(PathBuf::from);
+            }
+        })
+        .unwrap();
+        out.expect("no output")
+    }
+
+    /// Brightness of every frame. Sources made with [`COUNTER`] encode
+    /// their frame number in it, which tells exactly which frames survived.
+    fn counters(&self, p: &Path) -> Vec<u8> {
+        let out = Command::new(&self.ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(p)
+            .args(["-vf", "scale=1:1:flags=area,format=gray", "-fps_mode", "passthrough"])
+            .args(["-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        out.stdout.iter().map(|v| (f32::from(*v) / 8.0).round() as u8).collect()
+    }
+
     fn sequence(&self, any_frame: PathBuf) -> EncodeInput {
         let (_, info) = sequence::collapse(vec![any_frame], 4).pop().unwrap();
         EncodeInput::sequence(info.expect("a sequence"), 24.0)
@@ -122,15 +148,7 @@ fn odd_sized_sources_survive_every_h264_tool() {
     let other = b.make("other.mp4", "-f lavfi -i testsrc2=s=320x180:r=30:d=1 -pix_fmt yuv420p");
     let s = Settings::default();
 
-    let mut trimmed = None;
-    encode_trim_files(&b.ffmpeg, &[odd.clone()], 5, 5, None, &s, |e| {
-        assert_ne!(e.stage, "error", "{:?}", e.message);
-        if e.stage == "done" {
-            trimmed = e.message.map(PathBuf::from);
-        }
-    })
-    .unwrap();
-    let trimmed = trimmed.unwrap();
+    let trimmed = b.modify(&odd, ModifySpec { trim_start: 5, trim_end: 5, ..Default::default() });
     assert_eq!((b.size(&trimmed), b.frames(&trimmed)), ((638, 360), 20));
 
     let merged = b.dir.join("m.mp4");
@@ -233,48 +251,164 @@ fn prores_goes_in_and_prores_comes_out() {
         "master.mov",
         "-f lavfi -i testsrc2=s=128x72:r=24:d=1,format=yuva444p10le -c:v prores_ks -profile:v 4 -pix_fmt yuva444p10le",
     );
-    let s = Settings::default();
-    let mut keep = |e: ProgressEvent| assert_ne!(e.stage, "error", "{:?}", e.message);
-    encode_trim_files(&b.ffmpeg, &[src.clone()], 4, 0, None, &s, &mut keep).unwrap();
-    let spec = ModifySpec {
-        crop_rect: Some((0, 0, 64, 64)),
-        flip_h: false,
-        flip_v: false,
-        reverse: false,
-        rotate: 0,
-        remove_audio: false,
-        trim_start_sec: None,
-        trim_end_sec: None,
-        speed: 1.0,
-        interp: SpeedInterp::Drop,
-        overwrite: false,
-    };
-    encode_modify_files(&b.ffmpeg, &[src.clone()], spec.clone(), &s, &mut keep).unwrap();
-    let spec = ModifySpec { overwrite: true, ..spec };
-    encode_modify_files(&b.ffmpeg, &[src.clone()], spec, &s, &mut keep).unwrap();
-    for out in [b.dir.join("master_trimmed.mov"), b.dir.join("master_modified.mov"), src] {
+    let spec = ModifySpec { crop_rect: Some((0, 0, 64, 64)), trim_start: 4, ..Default::default() };
+    let copy = b.modify(&src, spec.clone());
+    b.modify(&src, ModifySpec { overwrite: true, ..spec });
+    for out in [copy, src] {
         let p = probe_video(&b.ffmpeg, &out);
         assert_eq!(p.prores, Some(ProResProfile::P4444), "{}", out.display());
         assert!(p.pix_fmt.unwrap().starts_with("yuva444p"), "alpha lost in {}", out.display());
+        assert_eq!(b.frames(&out), 20);
     }
+}
+
+/// 30 frames whose brightness is eight times their number.
+const COUNTER: &str = "-f lavfi -i color=black:s=64x64:r=30:d=1,format=gray,geq=lum=N*8";
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn trimming_is_exact_to_the_frame() {
+    let b = Bench::new("trim");
+    let mp4 = b.make("c.mp4", &format!("{COUNTER} -crf 1 -pix_fmt yuv420p -color_range pc"));
+    let gif = b.make(
+        "c.gif",
+        &format!("{COUNTER} -filter_complex [0:v]split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none"),
+    );
+    let webm = b.make("c.webm", &format!("{COUNTER} -c:v libvpx-vp9 -cpu-used 8 -crf 4 -b:v 0 -pix_fmt yuv420p -color_range pc"));
+
+    let ends = ModifySpec { trim_start: 4, trim_end: 10, ..Default::default() };
+    let hole = ModifySpec { trim_start: 2, trim_end: 2, cut: Some((10, 19)), ..Default::default() };
+    for src in [&mp4, &gif, &webm] {
+        let out = b.modify(src, ends.clone());
+        assert_eq!(b.counters(&out), (4..20).collect::<Vec<u8>>(), "{}", out.display());
+        let out = b.modify(src, hole.clone());
+        assert_eq!(b.counters(&out), (2..10).chain(20..28).collect::<Vec<u8>>(), "{}", out.display());
+    }
+    // A WebM can't hold H.264, so it becomes an MP4.
+    assert!(b.dir.join("c_modified_02.mp4").exists());
+
+    let still = save_frame(&b.ffmpeg, &mp4, 13, ImageCodec::Png).unwrap();
+    assert_eq!(b.counters(&still), [13]);
+    assert!(still.ends_with("c_frame_0013.png"));
+    let still = save_frame(&b.ffmpeg, &gif, 7, ImageCodec::Jpeg).unwrap();
+    assert_eq!(b.counters(&still), [7]);
 }
 
 #[test]
 #[ignore = "needs ffmpeg"]
-fn trim_picks_a_container_that_fits_and_outlives_a_bad_file() {
-    let b = Bench::new("trim");
+fn cutting_the_middle_takes_the_sound_with_it() {
+    let b = Bench::new("cut");
+    // A second of silence, a second of tone, a second of silence.
+    let src = b.make(
+        "s.mp4",
+        "-f lavfi -i testsrc2=s=64x64:r=30:d=3 -f lavfi -i sine=440:d=3 -af volume=0:enable='not(between(t,1,2))' -pix_fmt yuv420p -c:a aac",
+    );
+    let out = b.modify(&src, ModifySpec { cut: Some((30, 59)), ..Default::default() });
+    assert_eq!(b.frames(&out), 60);
+    let length = probe_duration(&b.ffmpeg, &out).unwrap();
+    assert!((1.95..2.1).contains(&length), "{length}");
+    let log = Command::new(&b.ffmpeg)
+        .args(["-hide_banner", "-i"])
+        .arg(&out)
+        .args(["-af", "volumedetect", "-vn", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&log.stderr).into_owned();
+    let mean: f64 = log.split("mean_volume: ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(mean < -35.0, "the tone should be gone: {mean} dB");
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn one_bad_file_does_not_end_a_batch() {
+    let b = Bench::new("batch");
     let bad = b.dir.join("bad.mp4");
     std::fs::write(&bad, b"not a movie").unwrap();
-    let webm = b.make("clip.webm", "-f lavfi -i testsrc2=s=64x64:r=30:d=1 -c:v libvpx-vp9 -cpu-used 8");
+    let short = b.make("short.mp4", "-f lavfi -i testsrc2=s=64x64:r=30:d=0.2 -pix_fmt yuv420p");
+    let good = b.make("good.mp4", "-f lavfi -i testsrc2=s=64x64:r=30:d=1 -pix_fmt yuv420p");
+    let spec = ModifySpec { trim_start: 5, trim_end: 5, ..Default::default() };
     let mut log = Vec::new();
-    encode_trim_files(&b.ffmpeg, &[bad, webm], 5, 5, None, &Settings::default(), |e| {
+    encode_modify_files(&b.ffmpeg, &[bad, short, good], spec, &Settings::default(), |e| {
         if e.stage == "error" || e.stage == "done" {
             log.push((e.file_index, e.stage));
         }
     })
     .unwrap();
-    assert_eq!(log, [(1, "error".to_string()), (2, "done".to_string())]);
-    assert_eq!(b.frames(&b.dir.join("clip_trimmed.mp4")), 20);
+    let expected = [(1, "error"), (2, "error"), (3, "done")].map(|(i, s)| (i, s.to_string()));
+    assert_eq!(log, expected);
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn modify_recolours_and_squares_video_and_images() {
+    let b = Bench::new("look");
+    let clip = b.make("r.mp4", "-f lavfi -i color=red:s=200x100:r=10:d=0.5 -crf 1 -pix_fmt yuv420p");
+    let png = b.make("r.png", "-f lavfi -i color=red:s=200x100 -frames:v 1 -update 1");
+
+    let spec = ModifySpec { invert: true, square: Some(SquareFill::White), ..Default::default() };
+    for src in [&clip, &png] {
+        let out = b.modify(src, spec.clone());
+        assert_eq!(b.size(&out), (200, 200));
+        let [r, g, bl] = b.pixel(&out, 100, 100);
+        assert!(r < 40 && g > 200 && bl > 200, "red should be cyan: {r},{g},{bl}");
+        assert!(b.pixel(&out, 100, 10).iter().all(|v| *v > 225), "padding should be white");
+    }
+
+    let spec = ModifySpec { grayscale: true, square: Some(SquareFill::Transparent), ..Default::default() };
+    let out = b.modify(&png, spec.clone());
+    assert_eq!(probe_video(&b.ffmpeg, &out).pix_fmt.as_deref(), Some("rgba"));
+    let [r, g, bl] = b.pixel(&out, 100, 100);
+    assert!(r.abs_diff(g) < 4 && g.abs_diff(bl) < 4, "{r},{g},{bl}");
+    // MP4 has no transparency to offer.
+    let out = b.modify(&clip, spec);
+    assert!(b.pixel(&out, 100, 10).iter().all(|v| *v < 25));
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn preview_clips_keep_every_frame() {
+    let b = Bench::new("proxy");
+    for (name, codec) in [("p.mov", "-c:v prores_ks"), ("p.gif", "")] {
+        let src = b.make(name, &format!("-f lavfi -i testsrc2=s=1920x1080:r=25:d=0.6 {codec}"));
+        let out = b.dir.join(format!("{name}.mp4"));
+        make_preview_clip(&b.ffmpeg, &src, &out, |_| {}).unwrap();
+        assert_eq!((b.size(&out), b.frames(&out)), ((960, 540), 15), "{name}");
+    }
+}
+
+/// The sample is a 2000×1500 photo in 12 tiles, tagged Display P3: left
+/// half sRGB (200, 60, 40), right half (60, 160, 90).
+#[test]
+#[ignore = "needs ffmpeg"]
+fn iphone_photos_come_out_whole_and_in_the_right_colours() {
+    let b = Bench::new("heic");
+    let photo = b.dir.join("IMG_0001.HEIC");
+    std::fs::write(&photo, include_bytes!("../testdata/iphone-photo.heic")).unwrap();
+    let info = media_info(&b.ffmpeg, &photo).unwrap();
+    assert_eq!((info.width, info.height, info.is_image), (2000, 1500, true));
+
+    let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 6);
+    let check = |out: &Path, size: (u32, u32)| {
+        assert_eq!(b.size(out), size, "{}", out.display());
+        let (l, r) = (b.pixel(out, size.0 / 4, 50), b.pixel(out, size.0 * 3 / 4, 50));
+        assert!(near(l, [200, 60, 40]) && near(r, [60, 160, 90]), "{l:?} {r:?} in {}", out.display());
+    };
+    // Resizing matters: it is what broke ffmpeg's own stitching.
+    let jpeg = Preset {
+        format: Format::Image,
+        image_codec: Some(ImageCodec::Jpeg),
+        width: Some(500),
+        ..mp4()
+    };
+    let (out, _) = b.encode(EncodeInput::File(photo.clone()), &jpeg);
+    check(&out, (500, 376));
+    let png = Preset { image_codec: Some(ImageCodec::Png), width: None, ..jpeg };
+    let (out, _) = b.encode(EncodeInput::File(photo.clone()), &png);
+    check(&out, (2000, 1500));
+    // The tools can't write HEIC, so they hand back a JPEG.
+    let out = b.modify(&photo, ModifySpec { flip_v: true, ..Default::default() });
+    assert_eq!(ext(&out), "jpg");
+    check(&out, (2000, 1500));
 }
 
 #[test]

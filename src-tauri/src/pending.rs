@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
 
+use crate::ffmpeg::ModifySpec;
 use crate::presets::Preset;
 
 /// What the user picked from the menu.
@@ -24,7 +25,6 @@ pub enum Action {
     Grayscale,
     Compare,
     Overlay,
-    Trim,
     Invert,
     MakeSquare,
     Modify,
@@ -56,11 +56,13 @@ pub struct PendingJob {
     pub files: Vec<String>,
     /// Settings chosen in the Custom dialog.
     pub custom_preset: Option<Preset>,
+    /// Changes chosen in the Modify dialog.
+    pub modify: Option<ModifySpec>,
 }
 
 impl PendingJob {
     pub fn new(action: Action, files: Vec<String>) -> Self {
-        Self { action, files, custom_preset: None }
+        Self { action, files, custom_preset: None, modify: None }
     }
 }
 
@@ -76,7 +78,10 @@ pub struct PendingJobInfo {
 impl From<PendingJob> for PendingJobInfo {
     fn from(job: PendingJob) -> Self {
         Self {
-            tool: job.action.direct_tool(),
+            tool: match job.modify {
+                Some(_) => Some("modify"),
+                None => job.action.direct_tool(),
+            },
             preset_id: match job.action {
                 Action::Preset(id) => Some(id),
                 _ => None,

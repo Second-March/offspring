@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+use crate::heic;
 use crate::jobs::{self, is_cancelled};
 use crate::paths;
 use crate::presets::{
-    Crop, Dither, Format, GifLoopMode, GuidesConfig, OverlayConfig, OverlaySlotKind, Preset,
-    ProResProfile, Settings, SpeedInterp, WatermarkSpec,
+    Crop, Dither, Format, GifLoopMode, GuidesConfig, KeepFrames, OverlayConfig, OverlaySlotKind,
+    Preset, ProResProfile, Settings, SpeedInterp, SquareFill, WatermarkSpec,
 };
 use crate::sequence::SequenceInfo;
 
@@ -57,15 +58,20 @@ pub enum EncodeInput {
 
 /// ffmpeg input args for a single file.
 ///
+/// iPhone photos are swapped for their decoded copy — see `heic`.
+///
 /// OpenEXR stores scene-linear light. Left alone, ffmpeg passes those
 /// values through as if they were already display-encoded and the result
 /// is far too dark (18% grey lands at 46/255 instead of 118), so EXR
 /// inputs get the sRGB transfer curve applied as they are decoded.
-fn file_input_args(path: &Path) -> Vec<OsString> {
+fn file_input_args(ffmpeg: &Path, path: &Path) -> Result<Vec<OsString>> {
     let mut args = decoder_args(path);
     args.push("-i".into());
-    args.push(path.as_os_str().to_owned());
-    args
+    args.push(match heic::is_heic(path) {
+        true => heic::decoded(ffmpeg, path)?.into_os_string(),
+        false => path.as_os_str().to_owned(),
+    });
+    Ok(args)
 }
 
 fn decoder_args(path: &Path) -> Vec<OsString> {
@@ -113,9 +119,9 @@ impl EncodeInput {
     /// Ffmpeg input arg list. For files that's just `-i <path>`. For
     /// sequences we prepend `-framerate` + `-start_number` because the
     /// image2 demuxer needs those before `-i` to interpret the pattern.
-    fn input_args(&self) -> Vec<OsString> {
-        match self {
-            Self::File(p) => file_input_args(p),
+    fn input_args(&self, ffmpeg: &Path) -> Result<Vec<OsString>> {
+        Ok(match self {
+            Self::File(p) => file_input_args(ffmpeg, p)?,
             Self::Sequence { info, fps, gap_list } => {
                 let mut args = decoder_args(&info.first_frame_path());
                 // f32's Display trims the trailing zero on whole numbers
@@ -146,7 +152,7 @@ impl EncodeInput {
                 OsString::from("-i"),
                 list_path.as_os_str().to_owned(),
             ],
-        }
+        })
     }
 
     /// Directory the output file should land in.
@@ -209,7 +215,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Apply the console-suppression flag on Windows. No-op elsewhere so the
 /// project keeps building on macOS/Linux for development.
-fn hide_console(cmd: &mut Command) -> &mut Command {
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -229,9 +235,9 @@ const FFMPEG_FILENAME: &str = "ffmpeg";
 /// from `ffmpeg`'s sibling, so it has to match what the bootstrap
 /// downloader writes next to ffmpeg.
 #[cfg(windows)]
-const FFPROBE_FILENAME: &str = "ffprobe.exe";
+pub const FFPROBE_FILENAME: &str = "ffprobe.exe";
 #[cfg(not(windows))]
-const FFPROBE_FILENAME: &str = "ffprobe";
+pub const FFPROBE_FILENAME: &str = "ffprobe";
 
 /// True iff `ffmpeg` was built with the dav1d AV1 decoder.
 ///
@@ -410,6 +416,8 @@ pub fn is_image_path(path: &Path) -> bool {
             | Some("tif")
             | Some("tiff")
             | Some("exr")
+            | Some("heic")
+            | Some("heif")
     )
 }
 
@@ -488,6 +496,10 @@ fn build_filter_chain(preset: &Preset) -> String {
 /// dropped every Modify-tool transform on the floor.
 fn build_filter_chain_with_width(preset: &Preset, width_override: Option<u32>) -> String {
     let mut parts: Vec<String> = Vec::new();
+    // Drop unwanted frames before spending any work on them.
+    if let Some(keep) = &preset.modify_keep {
+        parts.push(build_video_chop_filter(&keep.ranges));
+    }
     // Free-form crop rectangle from the Crop tool runs FIRST so every
     // subsequent filter (fps, scale, grayscale, etc.) sees only the
     // cropped region. This matches the user's mental model: "crop is
@@ -510,6 +522,9 @@ fn build_filter_chain_with_width(preset: &Preset, width_override: Option<u32>) -
         // later in the MP4 path handles that). Placed last so any
         // upstream crop/scale runs on the original color data.
         parts.push("format=gray".to_string());
+    }
+    if preset.modify_invert.unwrap_or(false) {
+        parts.push("negate".to_string());
     }
     if let Some(ref g) = preset.guides {
         parts.extend(guides_filters(g));
@@ -544,6 +559,16 @@ fn build_filter_chain_with_width(preset: &Preset, width_override: Option<u32>) -
     }
     if preset.modify_flip_v.unwrap_or(false) {
         parts.push("vflip".to_string());
+    }
+    if let Some(fill) = preset.modify_square {
+        let (format, color) = match fill {
+            SquareFill::Black => ("", "black"),
+            SquareFill::White => ("", "white"),
+            SquareFill::Transparent => ("format=rgba,", "black@0"),
+        };
+        parts.push(format!(
+            "{format}pad=w='max(iw,ih)':h='max(iw,ih)':x='(ow-iw)/2':y='(oh-ih)/2':color={color}"
+        ));
     }
     if preset.modify_reverse.unwrap_or(false) {
         // `reverse` buffers every frame before writing — fine for
@@ -631,13 +656,15 @@ fn effective_speed(preset: &Preset) -> Option<f32> {
 /// output time, so both have to use this rather than the source length. A
 /// 0.5× preset with a 10 MB target used to land near 20 MB.
 fn output_duration(preset: &Preset, source_s: Option<f64>) -> Option<f64> {
+    let speed = effective_speed(preset).map_or(1.0, f64::from);
+    if let Some(keep) = &preset.modify_keep {
+        return Some(keep.seconds() / speed);
+    }
     let source_s = source_s?;
-    let start = preset.modify_trim_start_sec.map_or(0.0, f64::from);
-    let end = preset
-        .modify_trim_end_sec
-        .map_or(source_s, |e| f64::from(e).min(source_s));
+    let start = preset.modify_trim_start_sec.unwrap_or(0.0);
+    let end = preset.modify_trim_end_sec.map_or(source_s, |e| e.min(source_s));
     let kept = (end - start).max(0.0);
-    Some(kept / effective_speed(preset).map_or(1.0, f64::from))
+    Some(kept / speed)
 }
 
 /// Bounds on the Modify tool's speed multiplier. The UI enforces the
@@ -1146,7 +1173,7 @@ fn video_input_cmd(
     input: &EncodeInput,
     preset: &Preset,
     filter: &str,
-) -> Command {
+) -> Result<Command> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", verbosity, "-y", "-hide_banner"]);
     // Modify-tool trim: insert `-ss <start> -to <end>` BEFORE -i so
@@ -1156,13 +1183,13 @@ fn video_input_cmd(
     // real file (sequences don't support seek the same way).
     if matches!(input, EncodeInput::File(_)) {
         if let Some(s) = preset.modify_trim_start_sec {
-            cmd.args(["-ss", &format!("{:.3}", s)]);
+            cmd.args(["-ss", &format!("{:.6}", s)]);
         }
         if let Some(e) = preset.modify_trim_end_sec {
-            cmd.args(["-to", &format!("{:.3}", e)]);
+            cmd.args(["-to", &format!("{:.6}", e)]);
         }
     }
-    for a in input.input_args() {
+    for a in input.input_args(ffmpeg)? {
         cmd.arg(a);
     }
     // Watermark vs. simple -vf path. When the Overlay tool's watermark
@@ -1181,7 +1208,7 @@ fn video_input_cmd(
     } else if !filter.is_empty() {
         cmd.args(["-vf", filter]);
     }
-    cmd
+    Ok(cmd)
 }
 
 /// Audio-side counterparts to the Modify tool's transforms, as an
@@ -1189,13 +1216,17 @@ fn video_input_cmd(
 /// video (`-vf`) filters. No-op when there's no audio stream — ffmpeg
 /// silently skips audio filters in that case.
 ///
+///   * dropped frames → the same stretches of sound dropped.
 ///   * reverse → `areverse`, so the backwards video has backwards sound.
 ///   * speed   → an `atempo` chain matching the video's `setpts`, so
 ///     picture and sound stay in sync.
 ///
-/// Order matches the video chain: reverse, then retime.
+/// Order matches the video chain: cut, reverse, then retime.
 fn modify_audio_filters(preset: &Preset) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if let Some(keep) = &preset.modify_keep {
+        out.push(build_audio_chop_filter(&keep.ranges, keep.fps));
+    }
     if preset.modify_reverse.unwrap_or(false) {
         out.push("areverse".to_string());
     }
@@ -1412,8 +1443,8 @@ pub fn encode_file_to(
             // cloneable, and both the hardware-encoder fallback and the
             // over-budget retry below need the same command with only
             // the encoder or its rate changed.
-            let build_cmd = |codec: &str, cap_kbps: Option<u32>| {
-            let mut cmd = video_input_cmd(ffmpeg, &verbosity, input, preset, &filter);
+            let build_cmd = |codec: &str, cap_kbps: Option<u32>| -> Result<Command> {
+            let mut cmd = video_input_cmd(ffmpeg, &verbosity, input, preset, &filter)?;
             cmd.args(["-c:v", codec, "-preset", &preset_speed]);
             match (cap_kbps, &preset.video_bitrate) {
                 (None, Some(br)) => {
@@ -1470,14 +1501,14 @@ pub fn encode_file_to(
                 cmd.arg("-an");
             }
             cmd.args(["-progress", "pipe:1"]).arg(&out);
-            cmd
+            Ok(cmd)
             };
 
             const MAX_ATTEMPTS: u32 = 3;
             let mut codec = codec;
             for attempt in 1..=MAX_ATTEMPTS {
                 let result = run_with_progress_cleanup(
-                    build_cmd(codec, cap_kbps), duration_s, file_index, total_files, &input_display, "encode", &out, &mut on_progress,
+                    build_cmd(codec, cap_kbps)?, duration_s, file_index, total_files, &input_display, "encode", &out, &mut on_progress,
                 );
                 if let Err(e) = result {
                     // The hardware encoder can refuse a job the software
@@ -1511,7 +1542,7 @@ pub fn encode_file_to(
                     });
                     codec = "libx264";
                     run_with_progress_cleanup(
-                        build_cmd(codec, cap_kbps), duration_s, file_index, total_files, &input_display, "encode", &out, &mut on_progress,
+                        build_cmd(codec, cap_kbps)?, duration_s, file_index, total_files, &input_display, "encode", &out, &mut on_progress,
                     )?;
                 }
 
@@ -1568,7 +1599,7 @@ pub fn encode_file_to(
                 )),
             });
 
-            let mut cmd = video_input_cmd(ffmpeg, &verbosity, input, preset, &filter);
+            let mut cmd = video_input_cmd(ffmpeg, &verbosity, input, preset, &filter)?;
             append_prores_args(&mut cmd, profile, has_alpha);
             // ProRes is a mastering format — the audio that rides
             // along with it is expected to be uncompressed. Anything
@@ -1637,7 +1668,7 @@ pub fn encode_file_to(
 
             let mut cmd = Command::new(ffmpeg);
             cmd.args(["-v", &verbosity, "-y", "-hide_banner"]);
-            for a in input.input_args() {
+            for a in input.input_args(ffmpeg)? {
                 cmd.arg(a);
             }
             // Same watermark vs -vf branching as the MP4 path — see
@@ -2230,16 +2261,22 @@ fn run_with_progress_cleanup(
 }
 
 /// Sampling rate for the GIF palette pass, or `None` to feed palettegen
-/// every frame. Aims ~120 frames spread evenly across the clip, clamped
-/// to 2–8 fps. `None` when the duration is unknown (can't size the
-/// rate) or when the preset's own fps is already at or below the sample
-/// rate — `fps=` with a rate HIGHER than its input duplicates frames,
-/// which would make the pass slower, not faster.
+/// every frame. Aims for ~120 frames spread evenly across the clip, and
+/// never fewer than 2 a second. `None` when the clip is short enough to
+/// have about that many anyway, when its duration is unknown (can't size
+/// the rate), or when the preset's own fps is already at or below the
+/// sample rate — `fps=` with a rate HIGHER than its input duplicates
+/// frames, which would make the pass slower, not faster.
+///
+/// The rate used to be capped at 8 fps as well. That left a two-second
+/// clip with 16 frames to pick colours from, and anything that only
+/// flashed by came out in the nearest colour that hadn't.
 fn palette_sample_fps(duration_s: Option<f64>, preset_fps: Option<u32>) -> Option<f64> {
     const PALETTE_SAMPLE_FRAMES: f64 = 120.0;
+    const SHORT_CLIP_S: f64 = 4.0;
     duration_s
-        .filter(|d| *d > 0.0)
-        .map(|d| (PALETTE_SAMPLE_FRAMES / d).clamp(2.0, 8.0))
+        .filter(|d| *d > SHORT_CLIP_S)
+        .map(|d| (PALETTE_SAMPLE_FRAMES / d).max(2.0))
         .filter(|s| preset_fps.map_or(true, |pf| f64::from(pf) > *s))
 }
 
@@ -2365,13 +2402,13 @@ fn encode_gif_once(
     // range, not the full clip.
     if matches!(input, EncodeInput::File(_)) {
         if let Some(s) = preset.modify_trim_start_sec {
-            palette_cmd.args(["-ss", &format!("{:.3}", s)]);
+            palette_cmd.args(["-ss", &format!("{:.6}", s)]);
         }
         if let Some(e) = preset.modify_trim_end_sec {
-            palette_cmd.args(["-to", &format!("{:.3}", e)]);
+            palette_cmd.args(["-to", &format!("{:.6}", e)]);
         }
     }
-    for a in input.input_args() {
+    for a in input.input_args(ffmpeg)? {
         palette_cmd.arg(a);
     }
     if let Some(wm) = &preset.watermark {
@@ -2438,13 +2475,13 @@ fn encode_gif_once(
     // must match so both passes see the same frames.
     if matches!(input, EncodeInput::File(_)) {
         if let Some(s) = preset.modify_trim_start_sec {
-            cmd.args(["-ss", &format!("{:.3}", s)]);
+            cmd.args(["-ss", &format!("{:.6}", s)]);
         }
         if let Some(e) = preset.modify_trim_end_sec {
-            cmd.args(["-to", &format!("{:.3}", e)]);
+            cmd.args(["-to", &format!("{:.6}", e)]);
         }
     }
-    for a in input.input_args() {
+    for a in input.input_args(ffmpeg)? {
         cmd.arg(a);
     }
     cmd.arg("-i").arg(&palette.0);
@@ -2560,6 +2597,10 @@ pub struct VideoProbe {
     /// promise to keep the source format (Trim, Modify) write ProRes back
     /// out instead of turning a 10-bit master into 8-bit H.264.
     pub prores: Option<ProResProfile>,
+    /// Frames are evenly spaced, so a frame number converts exactly to a
+    /// timestamp. False for GIFs with uneven delays and for most phone
+    /// video.
+    pub constant_rate: bool,
 }
 
 /// Probe the first video stream of `input` for dimensions + fps. Used by
@@ -2572,6 +2613,9 @@ pub fn probe_video(ffmpeg: &Path, input: &Path) -> VideoProbe {
     if !probe.exists() {
         return VideoProbe::default();
     }
+    // ffprobe would describe the first tile of an iPhone photo.
+    let decoded = heic::is_heic(input).then(|| heic::decoded(ffmpeg, input).ok()).flatten();
+    let input = decoded.as_deref().unwrap_or(input);
     let mut cmd = Command::new(&probe);
     cmd.args([
         "-v", "error",
@@ -2597,6 +2641,7 @@ pub fn probe_video(ffmpeg: &Path, input: &Path) -> VideoProbe {
     let mut p = VideoProbe::default();
     let mut rotation: Option<i32> = None;
     let (mut codec, mut profile) = ("", "");
+    let (mut declared, mut average) = ("", "");
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         match k.trim() {
@@ -2616,6 +2661,10 @@ pub fn probe_video(ffmpeg: &Path, input: &Path) -> VideoProbe {
             // fall back to `r_frame_rate` (declared rate) if we only saw
             // that one. GIF files typically only publish r_frame_rate.
             "avg_frame_rate" | "r_frame_rate" => {
+                match k.trim() {
+                    "avg_frame_rate" => average = v.trim(),
+                    _ => declared = v.trim(),
+                }
                 if p.fps.is_none() {
                     let exact = if let Some((num, den)) = v.trim().split_once('/') {
                         let n: f64 = num.parse().unwrap_or(0.0);
@@ -2637,6 +2686,7 @@ pub fn probe_video(ffmpeg: &Path, input: &Path) -> VideoProbe {
             _ => {}
         }
     }
+    p.constant_rate = p.fps.is_some() && declared == average && codec != "gif";
     if codec == "prores" {
         p.prores = Some(match profile {
             "Proxy" => ProResProfile::Proxy,
@@ -2790,7 +2840,7 @@ pub fn encode_merge_filter(
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", verbosity, "-y", "-hide_banner"]);
     for p in files {
-        cmd.args(file_input_args(p));
+        cmd.args(file_input_args(ffmpeg, p)?);
     }
     cmd.args(["-filter_complex", &graph]);
     cmd.args(["-map", "[v]"]);
@@ -2879,7 +2929,7 @@ pub fn derive_merge_preset(ffmpeg: &Path, first: &Path) -> Preset {
 /// Suffix is `_gray` so the output lands next to the source without
 /// overwriting it: `<stem>_gray.<ext>`.
 pub fn derive_grayscale_preset(ffmpeg: &Path, input: &Path) -> Preset {
-    use crate::presets::{Dither, Format, ImageCodec};
+    use crate::presets::{Dither, Format};
 
     let ext = input
         .extension()
@@ -2893,13 +2943,7 @@ pub fn derive_grayscale_preset(ffmpeg: &Path, input: &Path) -> Preset {
     // a native ImageCodec for (BMP, TIFF), fall back to PNG so we at
     // least produce a lossless output.
     if is_image_path(input) {
-        let codec = match ext.as_str() {
-            "jpg" | "jpeg" => ImageCodec::Jpeg,
-            "webp" => ImageCodec::Webp,
-            "avif" => ImageCodec::Avif,
-            // png, bmp, tif, tiff — anything else lands here.
-            _ => ImageCodec::Png,
-        };
+        let codec = image_codec_from_ext(input);
         return Preset {
             id: "__grayscale__".into(),
             name: "Greyscale".into(),
@@ -2949,7 +2993,7 @@ pub fn derive_grayscale_preset(ffmpeg: &Path, input: &Path) -> Preset {
 /// burns into a still image of the same type rather than an
 /// unexpected video clip.
 pub fn derive_overlay_preset(ffmpeg: &Path, input: &Path, cfg: OverlayConfig) -> Preset {
-    use crate::presets::{Dither, Format, ImageCodec, WatermarkSpec};
+    use crate::presets::{Dither, Format, WatermarkSpec};
 
     let ext = input
         .extension()
@@ -2983,12 +3027,7 @@ pub fn derive_overlay_preset(ffmpeg: &Path, input: &Path, cfg: OverlayConfig) ->
     };
 
     if is_image_path(input) {
-        let codec = match ext.as_str() {
-            "jpg" | "jpeg" => ImageCodec::Jpeg,
-            "webp" => ImageCodec::Webp,
-            "avif" => ImageCodec::Avif,
-            _ => ImageCodec::Png,
-        };
+        let codec = image_codec_from_ext(input);
         return Preset {
             id: "__overlay__".into(),
             name: "Overlay".into(),
@@ -3190,286 +3229,47 @@ fn build_audio_chop_filter(intervals: &[(u64, u64)], fps: f64) -> String {
     format!("aselect='{}',asetpts=N/SR/TB", exprs.join("+"))
 }
 
-/// Frame-accurate trim: for each input, strip `start_frames` from the
-/// front and `end_frames` from the back, write the result alongside the
-/// source as `<stem>_trimmed.<ext>`. Per-file independent — every input
-/// receives the same pair of values applied to its own timeline, so a
-/// 3-file selection produces 3 outputs.
+/// Timestamp to seek to so that `frame` is the first one decoded. A tenth
+/// of a frame early: enough that a container's rounded timestamps can't
+/// push it past its own frame, too little for the gap to earn a duplicate.
+fn frame_time(frame: u64, fps: f64) -> f64 {
+    ((frame as f64 - 0.1) / fps).max(0.0)
+}
+
+/// Give `preset` the trim for one file: `start` frames off the front,
+/// `end` off the back and the inclusive range `cut` out of the middle.
 ///
-/// `remove_range`, when `Some((rm_from, rm_to))`, also excises the
-/// frame range `[rm_from, rm_to]` (inclusive both ends) from the
-/// middle. Combinable with `start_frames`/`end_frames` — e.g. strip 5
-/// from each end AND cut frames 50-80 in one pass produces a single
-/// output joining the two surviving spans.
-///
-/// Internally each input collapses to a list of half-open kept
-/// intervals `[(start, end), ...]`. The single-interval case (no
-/// middle cut) uses ffmpeg's `trim`/`atrim` filters — well-trodden,
-/// minimum filter overhead. Two-interval cases (middle cut splits the
-/// keep region) switch to `select`/`aselect` which take an arbitrary
-/// boolean expression over frame number / timestamp, so multiple
-/// non-contiguous spans concatenate naturally.
-///
-/// Stream-copy isn't an option here: trimming on arbitrary frame
-/// boundaries crosses GOPs, so we re-encode at a near-lossless
-/// baseline (CRF 17 / preset=slow / 256k AAC for MP4, 255-color
-/// sierra2_4a-dithered palette for GIF) — Trim should feel seamless,
-/// not size-optimized. Audio, when present, is trimmed in seconds
-/// derived from `frames / fps` so video and audio stay in sync at
-/// frame boundaries.
-pub fn encode_trim_files(
+/// Counted per file rather than as timestamps, so "drop the last 10
+/// frames" means that for every clip in a selection, whatever its length.
+fn apply_trim(
     ffmpeg: &Path,
-    files: &[PathBuf],
-    start_frames: u32,
-    end_frames: u32,
-    remove_range: Option<(u32, u32)>,
-    settings: &Settings,
-    mut on_progress: impl FnMut(ProgressEvent),
+    input: &Path,
+    preset: &mut Preset,
+    (start, end, cut): (u64, u64, Option<(u64, u64)>),
 ) -> Result<()> {
-    if files.is_empty() {
-        bail!("Trim needs at least one file");
+    if start == 0 && end == 0 && cut.is_none() {
+        return Ok(());
     }
-    // Trim is intrinsically a video operation — there are no frames
-    // to trim from a still image. Refuse with a clear message rather
-    // than letting ffmpeg produce a 0-frame file.
-    if files.iter().all(|p| is_image_path(p)) {
-        bail!(
-            "Trim only works on videos and animated GIFs. Still images \
-             have no frames to remove. Use the Custom dialog or an \
-             image preset to re-encode them."
-        );
+    let total = probe_total_frames(ffmpeg, input)
+        .ok_or_else(|| anyhow!("Couldn't count this file's frames, so it can't be trimmed."))?;
+    let ranges = compute_kept_intervals(total, start, end, cut);
+    if ranges.is_empty() {
+        bail!("Nothing would be left: this file only has {total} frames.");
     }
-    let total = files.len();
-    for (idx, input) in files.iter().enumerate() {
-        // Abandon the rest of the batch once the user cancels,
-        // rather than spawning an ffmpeg per remaining file only to
-        // kill each one on its first cancel check.
-        if is_cancelled() {
-            break;
+    let probe = probe_video(ffmpeg, input);
+    // The UNROUNDED rate: treating 29.97 as 30 drifts a frame every 1001,
+    // which put the sound 0.6s off the picture in a ten-minute clip.
+    let fps = probe.fps_exact.filter(|f| *f > 0.0).unwrap_or(30.0);
+    match ranges[..] {
+        // One continuous range at a constant rate can seek straight to the
+        // start instead of decoding everything before it.
+        [(a, b)] if probe.constant_rate => {
+            preset.modify_trim_start_sec = (a > 0).then(|| frame_time(a, fps));
+            preset.modify_trim_end_sec = (b < total).then(|| frame_time(b, fps));
         }
-        let job = TrimJob {
-            ffmpeg,
-            input,
-            start_frames: start_frames as u64,
-            end_frames: end_frames as u64,
-            remove_range: remove_range.map(|(a, b)| (a as u64, b as u64)),
-            verbosity: settings.verbosity.as_deref().unwrap_or("warning"),
-            file_index: idx + 1,
-            total_files: total,
-        };
-        // Reported per file: one that can't be trimmed (too short,
-        // corrupt) must not take the rest of the batch with it.
-        let (stage, percent, message) = match job.run(&mut on_progress) {
-            Ok(out) => ("done", Some(1.0), out.display().to_string()),
-            Err(e) => ("error", None, e.to_string()),
-        };
-        on_progress(ProgressEvent {
-            file_index: idx + 1,
-            total_files: total,
-            input: input.display().to_string(),
-            stage: stage.into(),
-            percent,
-            message: Some(message),
-        });
+        _ => preset.modify_keep = Some(KeepFrames { ranges, fps }),
     }
     Ok(())
-}
-
-/// One file of a Trim batch.
-struct TrimJob<'a> {
-    ffmpeg: &'a Path,
-    input: &'a Path,
-    start_frames: u64,
-    end_frames: u64,
-    remove_range: Option<(u64, u64)>,
-    verbosity: &'a str,
-    file_index: usize,
-    total_files: usize,
-}
-
-impl TrimJob<'_> {
-    fn run(&self, on_progress: &mut impl FnMut(ProgressEvent)) -> Result<PathBuf> {
-        let Self { ffmpeg, input, verbosity, file_index, total_files, .. } = *self;
-        let input_display = input.display().to_string();
-        let mut say = |stage: &str, message: String| {
-            on_progress(ProgressEvent {
-                file_index,
-                total_files,
-                input: input_display.clone(),
-                stage: stage.into(),
-                percent: None,
-                message: Some(message),
-            })
-        };
-
-        let source_ext = input
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4")
-            .to_ascii_lowercase();
-        let is_gif = source_ext == "gif";
-        let probe = probe_video(ffmpeg, input);
-        // Frame index → timestamp must use the UNROUNDED rate. At 29.97
-        // (30000/1001) the rounded 30 drifts a frame every 1001, so a
-        // ten-minute NTSC clip had its audio cut ~0.6s away from the
-        // video cut. Falls back to the rounded value when the exact rate
-        // couldn't be read.
-        let fps_exact = probe
-            .fps_exact
-            .filter(|f| *f > 0.0)
-            .unwrap_or_else(|| f64::from(probe.fps.unwrap_or(30).max(1)));
-
-        let total_frames = probe_total_frames(ffmpeg, input)
-            .ok_or_else(|| anyhow!("Could not read frame count from this file."))?;
-        // The half-open kept intervals [start, end) (exclusive upper
-        // bound, matching ffmpeg's `trim` filter semantics).
-        let intervals = compute_kept_intervals(
-            total_frames,
-            self.start_frames,
-            self.end_frames,
-            self.remove_range,
-        );
-        if intervals.is_empty() {
-            bail!(
-                "Trim would leave nothing — file has {total_frames} frames, requested settings remove all of them."
-            );
-        }
-        let kept_frames: u64 = intervals.iter().map(|(a, b)| b - a).sum();
-        let kept_duration_s = kept_frames as f64 / fps_exact;
-        let middle_cut = if intervals.len() > 1 { ", middle cut" } else { "" };
-
-        let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
-        let ext = match probe.prores {
-            _ if is_gif => "gif",
-            Some(_) => "mov",
-            None => h264_ext(&source_ext),
-        };
-        let out = unique_output_path(
-            &input
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join(format!("{stem}_trimmed.{ext}")),
-        );
-        let has_audio = !is_gif && has_audio_stream(ffmpeg, input);
-
-        // Single interval → `trim`; several → `select` over the union.
-        // The audio side translates the same frame boundaries to seconds
-        // (frames / fps) so video and audio stay aligned at every cut.
-        let video_chop = build_video_chop_filter(&intervals);
-
-        let mut cmd = Command::new(ffmpeg);
-        cmd.args(["-v", verbosity, "-y", "-hide_banner"]);
-        cmd.arg("-i").arg(input);
-
-        // Held until the encode is done; the GIF branch fills it.
-        let palette = TempFile::new(stem, "trim.palette.png");
-        if is_gif {
-            // GIF: two-pass with palette. Trim before palettegen so the
-            // palette is built from the kept frames only — otherwise
-            // colors that only existed in trimmed-away frames could
-            // win a slot they're never going to use.
-            //
-            // Trim is meant to feel lossless — bump GIF quality to the
-            // top of the palette (the maximum a GIF can carry; the
-            // remaining 256th slot is reserved for transparency).
-            // `stats_mode=full` builds the palette from every kept
-            // frame instead of representative ones, which matters for
-            // animations whose colors shift over time. The size cost
-            // is real but Trim isn't the place to optimize size — the
-            // quality presets are.
-            say("palette", "Generating palette".into());
-            let mut pal_cmd = Command::new(ffmpeg);
-            pal_cmd.args(["-v", verbosity, "-y"]);
-            pal_cmd.arg("-i").arg(input);
-            pal_cmd
-                .args([
-                    "-filter_complex",
-                    &format!("[0:v]{video_chop},palettegen=max_colors=255:stats_mode=full"),
-                ])
-                .arg(&palette.0)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-            hide_console(&mut pal_cmd);
-            run_quiet_cancellable(pal_cmd, "trim palette pass")?;
-
-            // sierra2_4a is the highest-quality dither GIF supports —
-            // smoother gradients and less visible pattern noise than
-            // bayer at the cost of a slightly larger file. Trim wants
-            // quality first, so use it here even though our other GIF
-            // tools default to bayer for size.
-            say(
-                "encode",
-                format!("Encoding GIF — {kept_frames} frames (high quality){middle_cut}"),
-            );
-            cmd.arg("-i").arg(&palette.0);
-            cmd.args([
-                "-filter_complex",
-                &format!("[0:v]{video_chop}[v];[v][1:v]paletteuse=dither=sierra2_4a"),
-            ]);
-        } else {
-            say(
-                "encode",
-                format!(
-                    "Trimming — keeping {kept_frames} of {total_frames} frames (visually lossless{}{middle_cut})",
-                    if has_audio { " + audio" } else { "" },
-                ),
-            );
-            let video = match probe.prores {
-                Some(_) => video_chop,
-                None => with_even_dimensions(&video_chop),
-            };
-            let mut graph = format!("[0:v]{video}[v]");
-            if has_audio {
-                let audio_chop = build_audio_chop_filter(&intervals, fps_exact);
-                graph.push_str(&format!(";[0:a]{audio_chop}[a]"));
-            }
-            cmd.args(["-filter_complex", &graph]).args(["-map", "[v]"]);
-            if has_audio {
-                cmd.args(["-map", "[a]"]);
-            } else {
-                cmd.arg("-an");
-            }
-            if let Some(profile) = probe.prores {
-                let has_alpha = profile.supports_alpha()
-                    && probe.pix_fmt.as_deref().is_some_and(pix_fmt_has_alpha);
-                append_prores_args(&mut cmd, profile, has_alpha);
-                cmd.args(["-c:a", "pcm_s16le"]);
-            } else {
-                // Trim is "chop the ends, keep everything else" — quality
-                // should be transparent. CRF 17 is below x264's
-                // visually-lossless threshold (~18) so re-encoding round-
-                // trips without obvious quality loss; preset=slow gives
-                // better compression efficiency at that quality. yuv420p
-                // stays for player compatibility (yuv444p breaks Quick-
-                // Time and most consumer players). Audio jumps to 256k AAC
-                // — transparent for stereo content and the size delta is
-                // tiny next to the video.
-                cmd.args([
-                    "-c:v", "libx264",
-                    "-preset", "slow",
-                    "-crf", "17",
-                    "-pix_fmt", "yuv420p",
-                    "-movflags", "+faststart",
-                    "-c:a", "aac",
-                    "-b:a", "256k",
-                ]);
-            }
-        }
-
-        cmd.args(["-progress", "pipe:1"]).arg(&out);
-        run_with_progress_cleanup(
-            cmd,
-            Some(kept_duration_s),
-            file_index,
-            total_files,
-            &input_display,
-            "encode",
-            &out,
-            on_progress,
-        )?;
-        Ok(out)
-    }
 }
 
 /// Side-by-side Compare: stack N inputs horizontally into one output.
@@ -3577,7 +3377,7 @@ pub fn encode_compare_files(
         let mut pal_cmd = Command::new(ffmpeg);
         pal_cmd.args(["-v", &verbosity, "-y"]);
         for f in files {
-            pal_cmd.args(file_input_args(f));
+            pal_cmd.args(file_input_args(ffmpeg, f)?);
         }
         pal_cmd
             .args(["-filter_complex", &filter_p1])
@@ -3609,7 +3409,7 @@ pub fn encode_compare_files(
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", &verbosity, "-y", "-hide_banner"]);
         for f in files {
-            cmd.args(file_input_args(f));
+            cmd.args(file_input_args(ffmpeg, f)?);
         }
         cmd.arg("-i").arg(&palette.0);
         cmd.args(["-filter_complex", &filter_p2])
@@ -3640,7 +3440,7 @@ pub fn encode_compare_files(
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", &verbosity, "-y", "-hide_banner"]);
         for f in files {
-            cmd.args(file_input_args(f));
+            cmd.args(file_input_args(ffmpeg, f)?);
         }
         cmd.args(["-filter_complex", &filter])
             .args(["-map", "[vh]"])
@@ -3964,18 +3764,8 @@ pub fn encode_compare_grid_files(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let first_ext_raw = first
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4")
-        .to_ascii_lowercase();
     let (out_ext, image_codec): (String, Option<ImageCodec>) = if all_images {
-        let codec = match first_ext_raw.as_str() {
-            "jpg" | "jpeg" => ImageCodec::Jpeg,
-            "webp" => ImageCodec::Webp,
-            "avif" => ImageCodec::Avif,
-            _ => ImageCodec::Png,
-        };
+        let codec = image_codec_from_ext(first);
         // Normalise extension to the codec's canonical form so
         // "Pic.JPEG" → "Pic_grid.jpg" instead of "Pic_grid.JPEG".
         (codec.ext().to_string(), Some(codec))
@@ -4026,7 +3816,7 @@ pub fn encode_compare_grid_files(
                 &format!("{:.3}", image_loop_duration),
             ]);
         }
-        cmd.args(file_input_args(p));
+        cmd.args(file_input_args(ffmpeg, p)?);
     }
 
     cmd.args(["-filter_complex", &filter])
@@ -4103,7 +3893,9 @@ fn image_codec_from_ext(path: &Path) -> crate::presets::ImageCodec {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "jpg" | "jpeg" => ImageCodec::Jpeg,
+        // HEIC because nothing here can write one, and a photo saved as
+        // PNG is ten times the size for no visible gain.
+        "jpg" | "jpeg" | "heic" | "heif" => ImageCodec::Jpeg,
         "webp" => ImageCodec::Webp,
         "avif" => ImageCodec::Avif,
         _ => ImageCodec::Png,
@@ -4139,7 +3931,7 @@ fn codec_supports_alpha(codec: &crate::presets::ImageCodec) -> bool {
 fn probe_corner_color(ffmpeg: &Path, input: &Path) -> Option<(u8, u8, u8)> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-y"])
-        .args(file_input_args(input))
+        .args(file_input_args(ffmpeg, input).ok()?)
         .args(["-vf", "crop=1:1:0:0,format=rgb24"])
         .args(["-frames:v", "1", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
@@ -4216,6 +4008,7 @@ pub fn encode_invert_files(
         if is_cancelled() {
             break;
         }
+        heic::forget_decoded();
         let file_index = idx + 1;
         let input_display = input.display().to_string();
         let codec = image_codec_from_ext(input);
@@ -4242,7 +4035,7 @@ pub fn encode_invert_files(
 
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", &verbosity, "-y", "-hide_banner"])
-            .args(file_input_args(input))
+            .args(file_input_args(ffmpeg, input)?)
             .args(["-vf", &filter])
             .args(["-frames:v", "1"]);
         append_image_codec_args(&mut cmd, &codec);
@@ -4335,6 +4128,7 @@ pub fn encode_make_square_files(
         if is_cancelled() {
             break;
         }
+        heic::forget_decoded();
         let file_index = idx + 1;
         let input_display = input.display().to_string();
 
@@ -4440,7 +4234,7 @@ pub fn encode_make_square_files(
 
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", &verbosity, "-y", "-hide_banner"])
-            .args(file_input_args(input))
+            .args(file_input_args(ffmpeg, input)?)
             .args(["-vf", &filter])
             .args(["-frames:v", "1"]);
         append_image_codec_args(&mut cmd, &codec);
@@ -4518,13 +4312,95 @@ pub fn extract_preview_frame(
         .or_else(|_| preview_frame_at(ffmpeg, input, 0.0, out_path))
 }
 
+/// A small H.264 copy of `input` for the Modify dialog to scrub through,
+/// for everything a webview can't play itself: ProRes, GIF, MKV, HEVC
+/// without the paid Windows codec… Every frame is kept, so frame numbers
+/// in the preview are frame numbers in the source, and frequent keyframes
+/// keep scrubbing responsive.
+pub fn make_preview_clip(
+    ffmpeg: &Path,
+    input: &Path,
+    out: &Path,
+    mut on_progress: impl FnMut(ProgressEvent),
+) -> Result<()> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-y"])
+        .args(file_input_args(ffmpeg, input)?)
+        .args(["-map", "0:v:0", "-an"])
+        .args(["-vf", "scale=-2:'trunc(min(540,ih)/2)*2':flags=fast_bilinear"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "12"])
+        .args(["-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-movflags", "+faststart"])
+        .args(["-progress", "pipe:1"])
+        .arg(out);
+    let duration = probe_duration(ffmpeg, input);
+    run_with_progress_cleanup(cmd, duration, 1, 1, "", "encode", out, &mut on_progress)
+}
+
+/// Save frame number `frame` of a video as a still beside it, named
+/// `<stem>_frame_0042.<ext>`.
+pub fn save_frame(ffmpeg: &Path, input: &Path, frame: u64, codec: crate::presets::ImageCodec) -> Result<PathBuf> {
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    let name = format!("{stem}_frame_{frame:04}.{}", codec.ext());
+    let out = unique_output_path(&input.parent().unwrap_or(Path::new(".")).join(name));
+    let probe = probe_video(ffmpeg, input);
+    let fps = probe.fps_exact.filter(|f| *f > 0.0).unwrap_or(30.0);
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-y"]);
+    let mut filter = Vec::new();
+    if probe.constant_rate {
+        cmd.args(["-ss", &format!("{:.6}", frame_time(frame, fps))]);
+    } else {
+        filter.push(format!("select=eq(n\\,{frame})"));
+    }
+    cmd.args(file_input_args(ffmpeg, input)?);
+    if !filter.is_empty() {
+        cmd.args(["-vf", &filter.join(",")]);
+    }
+    cmd.args(["-frames:v", "1"]);
+    append_image_codec_args(&mut cmd, &codec);
+    cmd.args(["-update", "1"]).arg(&out).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    let result = cmd.output().context("starting ffmpeg")?;
+    if !result.status.success() || !out.exists() {
+        cleanup_partial_output(&out);
+        bail!("Couldn't save that frame. {}", String::from_utf8_lossy(&result.stderr).trim());
+    }
+    Ok(out)
+}
+
+/// What the Modify dialog needs to know about a file up front.
+#[derive(Serialize, Debug)]
+pub struct MediaInfo {
+    pub width: u32,
+    pub height: u32,
+    pub is_image: bool,
+    pub has_audio: bool,
+    pub fps: f64,
+    /// 0 for images, and when the frames can't be counted.
+    pub frames: u64,
+}
+
+pub fn media_info(ffmpeg: &Path, input: &Path) -> Option<MediaInfo> {
+    let probe = probe_video(ffmpeg, input);
+    let is_image = is_image_path(input);
+    Some(MediaInfo {
+        width: probe.width?,
+        height: probe.height?,
+        is_image,
+        has_audio: !is_image && has_audio_stream(ffmpeg, input),
+        fps: probe.fps_exact.filter(|f| *f > 0.0).unwrap_or(30.0),
+        frames: if is_image { 0 } else { probe_total_frames(ffmpeg, input).unwrap_or(0) },
+    })
+}
+
 fn preview_frame_at(ffmpeg: &Path, input: &Path, time_seconds: f64, out_path: &Path) -> Result<()> {
     let mut cmd = Command::new(ffmpeg);
     // -ss BEFORE -i = fast keyframe seek (input-side). For preview
     // frames we trade a few ms of seek inaccuracy for ~10x speed.
     cmd.args(["-v", "error", "-y"])
         .args(["-ss", &format!("{time_seconds}")])
-        .args(file_input_args(input))
+        .args(file_input_args(ffmpeg, input)?)
         .args(["-frames:v", "1"])
         .args(["-q:v", "5"])
         .arg(out_path)
@@ -4539,13 +4415,13 @@ fn preview_frame_at(ffmpeg: &Path, input: &Path, time_seconds: f64, out_path: &P
     Ok(())
 }
 
-/// Bundle of transform options the Modify dialog can request. Any
-/// combination is valid as long as at least one transform is
-/// active — `commands::encode_modify` enforces that up front.
-#[derive(Debug, Clone)]
+/// Everything the Modify dialog can ask for, as it sends it. Any
+/// combination is valid as long as at least one transform is active —
+/// [`ModifySpec::does_something`].
+#[derive(serde::Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct ModifySpec {
-    /// Crop rect in source pixels (x, y, w, h). `None` means no
-    /// crop — only the other transforms run.
+    /// Crop rect in source pixels (x, y, w, h).
     pub crop_rect: Option<(u32, u32, u32, u32)>,
     pub flip_h: bool,
     pub flip_v: bool,
@@ -4553,27 +4429,50 @@ pub struct ModifySpec {
     /// Clockwise rotation in degrees. Only 0 / 90 / 180 / 270 are
     /// honoured; anything else is treated as 0 by `build_filter_chain`.
     pub rotate: u32,
-    /// Drop the audio stream entirely. Forwarded into the derived
-    /// preset and consumed by the MP4 encode branch (`-an` instead
-    /// of the AAC re-encode + any `-af` audio filters).
+    /// Drop the audio stream entirely.
     pub remove_audio: bool,
-    /// Trim range in seconds. `None` on either end means "don't seek
-    /// that side" — both `None` is the no-trim default. Set by the
-    /// Modify dialog's two draggable handles overlaying the scrub
-    /// timeline. Ignored for image inputs.
-    pub trim_start_sec: Option<f32>,
-    pub trim_end_sec: Option<f32>,
-    /// Playback-speed multiplier. 1.0 means "leave it alone"; the
-    /// dialog clamps to [`MIN_SPEED`]..=[`MAX_SPEED`]. Ignored for
-    /// image inputs, which have no timeline to retime.
-    pub speed: f32,
-    /// Frame-resampling mode paired with `speed`. Irrelevant when
-    /// `speed` is 1.0.
+    /// Frames to take off the front and back of every file.
+    pub trim_start: u32,
+    pub trim_end: u32,
+    /// Inclusive frame range to cut out of the middle.
+    pub cut: Option<(u32, u32)>,
+    /// Playback-speed multiplier, kept to [`MIN_SPEED`]..=[`MAX_SPEED`].
+    /// `None` leaves it alone.
+    pub speed: Option<f32>,
+    /// Frame-resampling mode paired with `speed`.
     pub interp: SpeedInterp,
+    pub grayscale: bool,
+    pub invert: bool,
+    pub square: Option<SquareFill>,
     /// Replace the source file with the encoded output. Implemented
     /// as encode-to-temp + atomic rename so a failure leaves the
     /// source untouched.
     pub overwrite: bool,
+}
+
+impl ModifySpec {
+    pub fn does_something(&self) -> bool {
+        self.crop_rect.is_some()
+            || self.flip_h
+            || self.flip_v
+            || self.reverse
+            || matches!(self.rotate, 90 | 180 | 270)
+            || self.remove_audio
+            || self.trim_start > 0
+            || self.trim_end > 0
+            || self.cut.is_some()
+            || self.retime().is_some()
+            || self.grayscale
+            || self.invert
+            || self.square.is_some()
+    }
+
+    fn retime(&self) -> Option<f32> {
+        self.speed
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(MIN_SPEED, MAX_SPEED))
+            .filter(|s| (s - 1.0).abs() > 0.001)
+    }
 }
 
 /// Modify tool: per-file rectangular crop + optional flip / reverse
@@ -4605,6 +4504,7 @@ pub fn encode_modify_files(
         if is_cancelled() {
             break;
         }
+        heic::forget_decoded();
         let file_index = idx + 1;
         let input_display = input.display().to_string();
 
@@ -4632,58 +4532,25 @@ pub fn encode_modify_files(
             (cx, cy, cw, ch)
         });
 
-        let preset = derive_modify_preset(
-            ffmpeg,
-            input,
-            clamped_rect,
-            spec.flip_h,
-            spec.flip_v,
-            spec.reverse,
-            spec.remove_audio,
-            spec.rotate,
-            spec.trim_start_sec,
-            spec.trim_end_sec,
-            spec.speed,
-            spec.interp,
+        let mut preset = derive_modify_preset(ffmpeg, input, clamped_rect, &spec);
+        let trim = (
+            u64::from(spec.trim_start),
+            u64::from(spec.trim_end),
+            spec.cut.map(|(a, b)| (u64::from(a), u64::from(b))),
         );
-
-        let mut bits: Vec<String> = Vec::new();
-        if let Some((x, y, w, h)) = clamped_rect {
-            bits.push(format!("crop {w}x{h} at ({x}, {y})"));
+        if preset.format != Format::Image {
+            if let Err(e) = apply_trim(ffmpeg, input, &mut preset, trim) {
+                on_progress(ProgressEvent {
+                    file_index,
+                    total_files: total,
+                    input: input_display,
+                    stage: "error".into(),
+                    percent: None,
+                    message: Some(e.to_string()),
+                });
+                continue;
+            }
         }
-        if spec.rotate == 90 || spec.rotate == 180 || spec.rotate == 270 {
-            bits.push(format!("rotate-{}", spec.rotate));
-        }
-        if spec.flip_h { bits.push("flip-h".into()); }
-        if spec.flip_v { bits.push("flip-v".into()); }
-        if spec.reverse { bits.push("reverse".into()); }
-        if spec.remove_audio { bits.push("remove-audio".into()); }
-        if spec.trim_start_sec.is_some() || spec.trim_end_sec.is_some() {
-            let s = spec.trim_start_sec.unwrap_or(0.0);
-            let e_str = spec
-                .trim_end_sec
-                .map(|e| format!("{:.2}", e))
-                .unwrap_or_else(|| "end".to_string());
-            bits.push(format!("trim {s:.2}–{e_str}s"));
-        }
-        if (spec.speed - 1.0).abs() > 0.001 {
-            let mode = match spec.interp {
-                SpeedInterp::Drop => "drop",
-                SpeedInterp::Blend => "blend",
-                SpeedInterp::Motion => "motion",
-            };
-            bits.push(format!("speed {:.2}× ({mode})", spec.speed));
-        }
-        let summary = if bits.is_empty() { "encoding".into() } else { bits.join(" + ") };
-
-        on_progress(ProgressEvent {
-            file_index,
-            total_files: total,
-            input: input_display.clone(),
-            stage: "encode".into(),
-            percent: None,
-            message: Some(format!("Modify: {summary}")),
-        });
 
         let encode_input = EncodeInput::File(input.clone());
         let duration = encode_input.duration_hint(ffmpeg);
@@ -4827,65 +4694,56 @@ pub fn encode_modify_files(
 /// fields (`crop_rect`, `modify_flip_h`, `modify_flip_v`,
 /// `modify_reverse`, `modify_remove_audio`, `modify_rotate`) that
 /// `build_filter_chain` and the encode dispatcher read.
-#[allow(clippy::too_many_arguments)]
 pub fn derive_modify_preset(
     ffmpeg: &Path,
     input: &Path,
     crop_rect: Option<(u32, u32, u32, u32)>,
-    flip_h: bool,
-    flip_v: bool,
-    reverse: bool,
-    remove_audio: bool,
-    rotate: u32,
-    trim_start_sec: Option<f32>,
-    trim_end_sec: Option<f32>,
-    speed: f32,
-    interp: SpeedInterp,
+    spec: &ModifySpec,
 ) -> Preset {
     use crate::presets::{Dither, Format};
 
-    let ext = input
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4")
-        .to_ascii_lowercase();
+    let shared = Preset {
+        id: "__modify__".into(),
+        name: "Modify".into(),
+        suffix: "_modified".into(),
+        // Width and height stay unset: the crop's size IS the output's.
+        crop_rect,
+        grayscale: Some(spec.grayscale),
+        modify_flip_h: Some(spec.flip_h),
+        modify_flip_v: Some(spec.flip_v),
+        modify_rotate: Some(spec.rotate),
+        modify_invert: Some(spec.invert),
+        modify_square: spec.square,
+        ..Preset::default()
+    };
 
     if is_image_path(input) {
+        // No timeline, so none of the time-based options apply.
         let codec = image_codec_from_ext(input);
+        let square = spec.square.map(|fill| match fill {
+            SquareFill::Transparent if !codec_supports_alpha(&codec) => SquareFill::Black,
+            other => other,
+        });
         return Preset {
-            id: "__modify__".into(),
-            name: "Modify".into(),
             format: Format::Image,
-            suffix: "_modified".into(),
-            image_codec: Some(codec.clone()),
             image_quality: Some(codec.default_quality()),
+            image_codec: Some(codec),
             strip_metadata: Some(false),
-            crop_rect: crop_rect,
-            modify_flip_h: Some(flip_h),
-            modify_flip_v: Some(flip_v),
-            modify_reverse: Some(reverse),
-            // Images have no audio track, but we plumb the flag
-            // through anyway so the field stays a single source of
-            // truth no matter what branch ran.
-            modify_remove_audio: Some(remove_audio),
-            modify_rotate: Some(rotate),
-            modify_trim_start_sec: trim_start_sec,
-            modify_trim_end_sec: trim_end_sec,
-            ..Preset::default()
+            modify_square: square,
+            ..shared
         };
     }
 
+    let is_gif = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
     let probe = probe_video(ffmpeg, input);
-    let format = match probe.prores {
-        _ if ext == "gif" => Format::Gif,
-        Some(_) => Format::ProRes,
-        None => Format::Mp4,
-    };
+    let retime = spec.retime();
     Preset {
-        id: "__modify__".into(),
-        name: "Modify".into(),
-        format,
-        suffix: "_modified".into(),
+        format: match probe.prores {
+            _ if is_gif => Format::Gif,
+            Some(_) => Format::ProRes,
+            None => Format::Mp4,
+        },
+        prores_profile: probe.prores,
         // Only pin an output frame rate when a speed change actually
         // needs one. `setpts` moves timestamps without adding or
         // removing frames, so the retime path needs an explicit target
@@ -4894,32 +4752,25 @@ pub fn derive_modify_preset(
         // `fps=30` in the chain for every 29.97 source. That resamples
         // the whole clip (a duplicated frame roughly every 1001 frames)
         // for a user who only asked to mirror the picture.
-        fps: if (speed - 1.0).abs() > 0.001 {
-            probe.fps
-        } else {
-            None
-        },
-        palette_colors: Some(128),
-        dither: Some(Dither::Bayer),
-        bayer_scale: Some(3),
-        // Visually-lossless baseline — Crop is "preserve everything,
-        // just remove pixels outside the rect".
-        crf: Some(18),
-        preset_speed: Some("medium".into()),
-        audio_bitrate: Some("192k".into()),
+        fps: retime.and(probe.fps),
+        // The best a GIF can do (the 256th colour is transparency). This
+        // tool is for changing a clip, not for making it smaller.
+        palette_colors: Some(255),
+        dither: Some(Dither::Sierra24a),
+        // Below x264's visually-lossless threshold, for the same reason.
+        crf: Some(17),
+        preset_speed: Some("slow".into()),
+        audio_bitrate: Some("256k".into()),
         use_cuda: Some(false),
-        crop_rect: crop_rect,
-        modify_flip_h: Some(flip_h),
-        modify_flip_v: Some(flip_v),
-        modify_reverse: Some(reverse),
-        modify_remove_audio: Some(remove_audio),
-        modify_rotate: Some(rotate),
-        modify_trim_start_sec: trim_start_sec,
-        modify_trim_end_sec: trim_end_sec,
-        modify_speed: Some(speed),
-        modify_interp: Some(interp),
-        prores_profile: probe.prores,
-        ..Preset::default()
+        modify_square: spec.square.map(|fill| match fill {
+            SquareFill::White => SquareFill::White,
+            _ => SquareFill::Black,
+        }),
+        modify_reverse: Some(spec.reverse),
+        modify_remove_audio: Some(spec.remove_audio),
+        modify_speed: retime,
+        modify_interp: Some(spec.interp),
+        ..shared
     }
 }
 
@@ -4951,18 +4802,7 @@ fn encode_compare_images(
         .unwrap_or("output");
 
     // Pick output codec from the first input's extension.
-    let first_ext = first
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("png")
-        .to_ascii_lowercase();
-    let codec = match first_ext.as_str() {
-        "jpg" | "jpeg" => ImageCodec::Jpeg,
-        "webp" => ImageCodec::Webp,
-        "avif" => ImageCodec::Avif,
-        // png, bmp, tif, tiff — anything else.
-        _ => ImageCodec::Png,
-    };
+    let codec = image_codec_from_ext(first);
     let out_ext = codec.ext();
 
     // Build the same scale+hstack graph as the video path, minus the
@@ -5008,7 +4848,7 @@ fn encode_compare_images(
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", &verbosity, "-y", "-hide_banner"]);
     for f in files {
-        cmd.args(file_input_args(f));
+        cmd.args(file_input_args(ffmpeg, f)?);
     }
     let filter = format!("{norm};{stacked}[vh]");
     cmd.args(["-filter_complex", &filter])
@@ -5064,11 +4904,10 @@ mod tests {
 
     #[test]
     fn palette_sample_fps_scales_with_duration() {
-        // ~120 frames spread across the clip, clamped to 2–8 fps.
+        // ~120 frames spread across the clip, at least 2 a second.
         assert_eq!(palette_sample_fps(Some(60.0), None), Some(2.0));
         assert_eq!(palette_sample_fps(Some(30.0), None), Some(4.0));
-        assert_eq!(palette_sample_fps(Some(15.0), None), Some(8.0)); // upper clamp
-        assert_eq!(palette_sample_fps(Some(5.0), None), Some(8.0)); // upper clamp
+        assert_eq!(palette_sample_fps(Some(5.0), None), Some(24.0));
         assert_eq!(palette_sample_fps(Some(600.0), None), Some(2.0)); // lower clamp
     }
 
@@ -5077,6 +4916,8 @@ mod tests {
         // Unknown or degenerate duration → can't size the rate.
         assert_eq!(palette_sample_fps(None, None), None);
         assert_eq!(palette_sample_fps(Some(0.0), None), None);
+        // Short enough to look at every frame.
+        assert_eq!(palette_sample_fps(Some(2.0), None), None);
         // Preset fps at or below the sample rate → `fps=` would
         // duplicate frames instead of dropping them.
         assert_eq!(palette_sample_fps(Some(30.0), Some(4)), None);

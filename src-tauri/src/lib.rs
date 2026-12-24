@@ -12,6 +12,7 @@ mod defaults;
 #[cfg(test)]
 mod e2e;
 mod ffmpeg;
+mod heic;
 mod integration;
 mod jobs;
 mod natural;
@@ -216,12 +217,14 @@ pub fn run() {
             commands::encode_compare,
             commands::encode_compare_grid,
             commands::encode_overlay,
-            commands::encode_trim,
             commands::encode_invert,
             commands::encode_make_square,
             commands::encode_modify,
-            commands::probe_dimensions,
+            commands::prepare_modify,
+            commands::media_info,
             commands::extract_preview_frame,
+            commands::make_preview_clip,
+            commands::save_frame,
             commands::get_pending_job,
             commands::prepare_custom_encode,
             updates::check_for_updates,
@@ -253,27 +256,6 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 integration::services_mac::register(&handle);
-            }
-
-            // Auto-download ffmpeg in the background when nothing is
-            // resolvable — no user-configured path in settings, no
-            // managed copy already installed, and no `ffmpeg` on PATH.
-            // Standard build only; Studio explicitly ships with no
-            // outbound network calls. The download runs on a background
-            // thread (spawn_download returns immediately), so the main
-            // window comes up without waiting on the network. Progress
-            // surfaces through the `ffmpeg-download` event the Settings
-            // UI already listens for; an in-progress encode is still
-            // gated on ffmpeg being present, so the user gets a clear
-            // "not ready yet" error if they try to convert before the
-            // background install finishes.
-            #[cfg(not(feature = "studio"))]
-            {
-                let settings = presets::load_settings().unwrap_or_default();
-                if ffmpeg::resolve_ffmpeg(&settings).is_err() {
-                    dlog!("auto-download: ffmpeg unresolvable, kicking off bootstrap");
-                    bootstrap::spawn_download(handle.clone());
-                }
             }
 
             // Seed pending state with the primary's own command and start
@@ -376,6 +358,8 @@ pub fn run() {
                 if let Some(state) = window.try_state::<PendingState>() {
                     state.forget(window.label());
                 }
+                // Nobody is left to see the result, or to stop it.
+                jobs::cancel(window.label());
             }
         })
         .build(tauri::generate_context!())
@@ -436,7 +420,9 @@ fn merge_pending(handle: &tauri::AppHandle, cmd: Option<Command>) {
         Some(Command::Invert { files }) => (Action::Invert, files),
         Some(Command::MakeSquare { files }) => (Action::MakeSquare, files),
         Some(Command::Modify { files }) => (Action::Modify, files),
-        Some(Command::Trim { files }) => (Action::Trim, files),
+        // Trimming moved into Modify. The verb stays for menu entries
+        // written by an earlier version.
+        Some(Command::Trim { files }) => (Action::Modify, files),
         // FirstRun / Cleanup are the headless fast-paths handled in
         // `run()` and never reach here. A plain launch and "Offspring
         // settings" both want the main window.

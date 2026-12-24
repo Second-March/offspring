@@ -57,10 +57,7 @@ pub enum Command {
         /// Input files.
         files: Vec<PathBuf>,
     },
-    /// Open the Trim mini-dialog pre-filled with the last-used frame
-    /// counts. The user enters how many frames to strip from the start
-    /// and end; the same window then navigates to /progress/ and runs
-    /// the per-file trim encode. Output is `<stem>_trimmed.<ext>`.
+    /// Older name for `modify`, which does the trimming now.
     Trim {
         /// Input files.
         files: Vec<PathBuf>,

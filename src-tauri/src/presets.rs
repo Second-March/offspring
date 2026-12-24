@@ -181,22 +181,38 @@ pub enum GifLoopMode {
 ///   `mci` mode). Genuinely synthesises in-between frames, which is
 ///   what makes a slow-motion clip look smooth instead of stuttery.
 ///   Very slow, and can smear on fast cuts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum SpeedInterp {
+    #[default]
     Drop,
     Blend,
     Motion,
 }
 
-impl SpeedInterp {
-    /// Parse the wire value the frontend sends. Anything unrecognised
-    /// falls back to `Drop` — the cheapest, least surprising mode.
-    pub fn from_wire(s: &str) -> Self {
-        match s {
-            "blend" => SpeedInterp::Blend,
-            "motion" => SpeedInterp::Motion,
-            _ => SpeedInterp::Drop,
-        }
+/// What the Modify tool pads the short side with to make a square.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SquareFill {
+    Black,
+    White,
+    /// Images only, and only the formats that can store it; the encoder
+    /// treats it as black anywhere else.
+    Transparent,
+}
+
+/// The parts of a clip the Modify tool keeps, as half-open frame ranges.
+/// The exact source rate comes along so the sound can be cut at the same
+/// points as the picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeepFrames {
+    pub ranges: Vec<(u64, u64)>,
+    pub fps: f64,
+}
+
+impl KeepFrames {
+    pub fn seconds(&self) -> f64 {
+        self.ranges.iter().map(|(a, b)| b - a).sum::<u64>() as f64 / self.fps
     }
 }
 
@@ -339,9 +355,20 @@ pub struct Preset {
     #[serde(skip)]
     pub modify_rotate: Option<u32>,
 
+    /// Keep only these frames, before anything else runs. The Modify
+    /// dialog's trim and "cut out the middle" both end up here.
+    #[serde(skip)]
+    pub modify_keep: Option<KeepFrames>,
+    /// Flip every colour to its opposite. Modify-dialog only.
+    #[serde(skip)]
+    pub modify_invert: Option<bool>,
+    /// Pad the short side until the frame is square. Modify-dialog only.
+    #[serde(skip)]
+    pub modify_square: Option<SquareFill>,
+
     /// Trim the input to the half-open range [start, end) seconds
-    /// before any other filters run. Populated by the Modify
-    /// dialog's trim handles. Translates to `-ss <start>` and
+    /// before any other filters run. The fast path for a Modify trim
+    /// that is one continuous range (see `apply_trim`). Translates to `-ss <start>` and
     /// `-to <end>` placed BEFORE `-i <input>` so ffmpeg input-seeks
     /// and stops decoding at `end` — much cheaper than filter-based
     /// `trim=` which would decode the whole clip and discard.
@@ -353,9 +380,9 @@ pub struct Preset {
     /// Image inputs ignore these — there's nothing to trim on a
     /// single frame.
     #[serde(skip)]
-    pub modify_trim_start_sec: Option<f32>,
+    pub modify_trim_start_sec: Option<f64>,
     #[serde(skip)]
-    pub modify_trim_end_sec: Option<f32>,
+    pub modify_trim_end_sec: Option<f64>,
 
     /// Playback-speed multiplier. 1.0 (or `None`) leaves the clip
     /// alone, 2.0 makes it play twice as fast (half the duration),
@@ -436,6 +463,9 @@ impl Default for Preset {
             modify_reverse: None,
             modify_remove_audio: None,
             modify_rotate: None,
+            modify_keep: None,
+            modify_invert: None,
+            modify_square: None,
             modify_trim_start_sec: None,
             modify_trim_end_sec: None,
             modify_speed: None,
