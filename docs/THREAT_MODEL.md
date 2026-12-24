@@ -20,8 +20,8 @@ a per-user Windows app that:
 - Registers itself with the Windows shell so right-clicking a file
   shows an "Offspring" submenu.
 - Optionally registers a sparse-MSIX shell extension for Windows 11's
-  modern menu (signed with a self-signed dev cert that the installer
-  trusts at machine scope, admin-only).
+  modern menu (signed with our SSL.com certificate; nothing is added to
+  the PC's certificate stores).
 
 It does not maintain network state, listen on any port, accept files
 over the network, or run as a service.

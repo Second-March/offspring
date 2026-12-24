@@ -18,8 +18,7 @@
 //! * `modern_menu` (see `modern_menu` submodule — landing in Phase 5) — an
 //!   MSIX sparse package registering an `IExplorerCommand` COM handler to
 //!   surface Offspring in the Windows 11 _top-level_ right-click menu.
-//!   Opt-in via `Settings.modern_menu_enabled` because enabling it prompts
-//!   the user to trust our self-signed cert.
+//!   Opt-in via `Settings.modern_menu_enabled`.
 //!
 //! `sync_all(presets, settings)` is the single entry point that callers
 //! (first-run hook, save_presets/save_settings commands) should use — it
@@ -35,6 +34,13 @@
 // implementations below.
 #[cfg(windows)]
 pub mod context_menu;
+// The rules for which entry works on which file. One source for both
+// Windows menus: the shell extension is a separate crate that must stay
+// small, so it owns the file and the app compiles it in from there.
+#[cfg(windows)]
+#[path = "../../../shell-ext/src/menu_rules.rs"]
+#[allow(dead_code)] // classifying file names is only needed over there
+mod menu_rules;
 #[cfg(windows)]
 pub mod modern_menu;
 #[cfg(windows)]
@@ -43,6 +49,8 @@ pub mod sendto;
 pub mod services_mac;
 #[cfg(target_os = "macos")]
 pub mod dock_mac;
+#[cfg(target_os = "macos")]
+pub mod window_mac;
 
 use anyhow::Result;
 
@@ -115,6 +123,7 @@ pub fn cleanup_all() -> Result<()> {
     let _ = context_menu::cleanup();
     let _ = sendto::cleanup();
     let _ = modern_menu::cleanup();
+    let _ = modern_menu::forget_old_certificates();
     // Drop the shared ExePath key only at full uninstall — individual
     // per-feature cleanups leave it alone so toggling a surface off
     // doesn't break the others.

@@ -1,5 +1,7 @@
 <script lang="ts">
-  import type { Preset, ImageCodec, ProResProfile, GifLoopMode } from "$lib/types";
+  import type {
+    Preset, Format, ImageCodec, ProResProfile, GifLoopMode, VideoCodec, AudioCodec,
+  } from "$lib/types";
 
   // The `min`/`max` attributes on a number input only gate the stepper
   // and form validation — a typed or pasted value sails straight past
@@ -81,6 +83,28 @@
     avif: { label: "CRF (0–63, lower=better)", min: 0,  max: 63,  default: 24, hint: "Lower = better quality, larger file. 24 is a good middle ground." },
   };
 
+  // Every video codec has its own CRF scale. Mirrors `crf_scale` in
+  // encoder.rs; the defaults look about the same as each other.
+  const CRF: Record<VideoCodec | "vp9", { max: number; default: number }> = {
+    h264: { max: 51, default: 23 },
+    hevc: { max: 51, default: 26 },
+    av1:  { max: 63, default: 35 },
+    vp9:  { max: 63, default: 31 },
+  };
+  const scaleOf = (p: Preset) => CRF[p.format === "webm" ? "vp9" : (p.video_codec ?? "h264")];
+  const crf = $derived(scaleOf(preset));
+
+  // Change format or codec and bring the quality along: an untouched
+  // default becomes the new codec's default, anything else only has to fit
+  // its range.
+  function switchScale(change: () => void) {
+    const before = scaleOf(preset);
+    change();
+    const after = scaleOf(preset);
+    if (preset.crf === before.default) preset.crf = after.default;
+    else if (preset.crf != null) preset.crf = Math.min(after.max, preset.crf);
+  }
+
   // Default the codec to PNG when format flips to image and no codec
   // is set yet; saves the user one click on a fresh preset.
   $effect(() => {
@@ -93,190 +117,233 @@
   });
 </script>
 
+{#snippet speedSelect()}
+  <select
+    value={String(preset.speed ?? 1)}
+    onchange={(e) => {
+      const v = parseFloat((e.currentTarget as HTMLSelectElement).value);
+      preset.speed = !Number.isFinite(v) || v === 1 ? null : v;
+    }}
+  >
+    <option value="0.5">0.5× (slow motion)</option>
+    <option value="1">1× (normal)</option>
+    <option value="1.5">1.5×</option>
+    <option value="2">2×</option>
+    <option value="3">3×</option>
+    <option value="4">4×</option>
+    <option value="6">6×</option>
+    <option value="8">8×</option>
+  </select>
+{/snippet}
+
+{#snippet audioBitrate(placeholder: string)}
+  <div>
+    <label>Audio bitrate</label>
+    <input
+      type="text"
+      value={preset.audio_bitrate ?? ""}
+      oninput={(e) => {
+        const v = (e.currentTarget as HTMLInputElement).value;
+        preset.audio_bitrate = v === "" ? null : v;
+      }}
+      {placeholder}
+    />
+  </div>
+{/snippet}
+
 <div class="grid">
   <div>
     <label>Format</label>
-    <select bind:value={preset.format}>
+    <select
+      value={preset.format}
+      onchange={(e) => {
+        const v = (e.currentTarget as HTMLSelectElement).value as Format;
+        switchScale(() => (preset.format = v));
+      }}
+    >
       <option value="gif">GIF</option>
       <option value="mp4">MP4</option>
+      <option value="webm">WebM</option>
       <option value="prores">ProRes (.mov)</option>
       <option value="image">Image</option>
+      <option value="audio">Audio</option>
     </select>
   </div>
   <div>
     <label>Suffix</label>
     <input type="text" bind:value={preset.suffix} placeholder="_720p" />
   </div>
-  <div>
-    <label>Width (px)</label>
-    <input
-      type="number"
-      value={preset.width ?? ""}
-      onchange={(e) => commitIntOrNull(e, 2, 16384, (v) => (preset.width = v))}
-      placeholder="auto"
-    />
-  </div>
-  <div>
-    <label>Height (px)</label>
-    <input
-      type="number"
-      value={preset.height ?? ""}
-      onchange={(e) => commitIntOrNull(e, 2, 16384, (v) => (preset.height = v))}
-      placeholder="auto"
-    />
-  </div>
-  {#if preset.format === "gif"}
-    <!-- GIF frame timing, shown BOTH ways: fps and ms-per-frame are the
-         same stored value (ms = 1000 / fps) rendered from two angles, so
-         "what do 100 fps vs 5 fps get you" is never opaque. Editing
-         either updates the other. The ms field commits on change (not
-         per keystroke) so the round-tripped value doesn't fight the
-         user mid-typing. -->
+  {#if preset.format !== "audio"}
     <div>
-      <label>FPS</label>
+      <label>Width (px)</label>
       <input
         type="number"
-        min="1"
-        max="100"
-        value={preset.fps ?? ""}
-        onchange={(e) => commitIntOrNull(e, 1, 100, (v) => (preset.fps = v))}
-        placeholder="keep source"
+        value={preset.width ?? ""}
+        onchange={(e) => commitIntOrNull(e, 2, 16384, (v) => (preset.width = v))}
+        placeholder="auto"
       />
-      <span class="hint">
-        {preset.fps ? `= ${Math.round(1000 / preset.fps)} ms per frame` : "matches the source clip"}
-      </span>
     </div>
     <div>
-      <label title="How long each frame stays on screen — the same value as FPS, expressed as time. The GIF format stores time in whole 10 ms steps, so 10 ms (100 fps) is the fastest a GIF can express — and most players clamp anything under 20 ms to a slow 100 ms. 20 ms = 50 fps is the fastest speed that plays reliably everywhere; for faster motion use an MP4 preset.">
-        Frame duration (ms)
-      </label>
+      <label>Height (px)</label>
       <input
         type="number"
-        min="10"
-        max="1000"
-        step="10"
-        value={preset.fps ? Math.round(1000 / preset.fps) : ""}
-        onchange={(e) => {
-          const v = (e.currentTarget as HTMLInputElement).value;
-          const ms = clampIntOrNull(v, 10, 1000);
-          preset.fps = ms == null ? null : Math.max(1, Math.round(1000 / ms));
-        }}
-        placeholder="keep source"
+        value={preset.height ?? ""}
+        onchange={(e) => commitIntOrNull(e, 2, 16384, (v) => (preset.height = v))}
+        placeholder="auto"
       />
-      <span class="hint" class:hint-warn={preset.fps != null && preset.fps > 50}>
-        {#if preset.fps != null && preset.fps > 50}
-          under 20 ms most players clamp to a slow 100 ms — 20 ms (50 fps) is the fastest reliable GIF speed
-        {:else}
-          GIF timing runs in 10 ms steps
+    </div>
+    {#if preset.width && preset.height}
+      <div class="full">
+        <label class="inline" title="When off, the size is a limit: the picture keeps its own shape, portrait clips use the size turned on its side, and small ones aren't enlarged.">
+          <input
+            type="checkbox"
+            checked={preset.pad ?? true}
+            onchange={(e) => {
+              preset.pad = (e.currentTarget as HTMLInputElement).checked;
+            }}
+          />
+          Fill the exact size with black bars
+        </label>
+      </div>
+    {/if}
+    {#if preset.format === "gif"}
+      <!-- GIF frame timing, shown BOTH ways: fps and ms-per-frame are the
+           same stored value (ms = 1000 / fps) rendered from two angles, so
+           "what do 100 fps vs 5 fps get you" is never opaque. Editing
+           either updates the other. The ms field commits on change (not
+           per keystroke) so the round-tripped value doesn't fight the
+           user mid-typing. -->
+      <div>
+        <label>FPS</label>
+        <input
+          type="number"
+          min="1"
+          max="100"
+          value={preset.fps ?? ""}
+          onchange={(e) => commitIntOrNull(e, 1, 100, (v) => (preset.fps = v))}
+          placeholder="keep source"
+        />
+        <span class="hint">
+          {preset.fps ? `= ${Math.round(1000 / preset.fps)} ms per frame` : "matches the source clip"}
+        </span>
+      </div>
+      <div>
+        <label title="How long each frame stays on screen — the same value as FPS, expressed as time. The GIF format stores time in whole 10 ms steps, so 10 ms (100 fps) is the fastest a GIF can express — and most players clamp anything under 20 ms to a slow 100 ms. 20 ms = 50 fps is the fastest speed that plays reliably everywhere; for faster motion use an MP4 preset.">
+          Frame duration (ms)
+        </label>
+        <input
+          type="number"
+          min="10"
+          max="1000"
+          step="10"
+          value={preset.fps ? Math.round(1000 / preset.fps) : ""}
+          onchange={(e) => {
+            const v = (e.currentTarget as HTMLInputElement).value;
+            const ms = clampIntOrNull(v, 10, 1000);
+            preset.fps = ms == null ? null : Math.max(1, Math.round(1000 / ms));
+          }}
+          placeholder="keep source"
+        />
+        <span class="hint" class:hint-warn={preset.fps != null && preset.fps > 50}>
+          {#if preset.fps != null && preset.fps > 50}
+            under 20 ms most players clamp to a slow 100 ms — 20 ms (50 fps) is the fastest reliable GIF speed
+          {:else}
+            GIF timing runs in 10 ms steps
+          {/if}
+        </span>
+      </div>
+      <div>
+        <!-- Playback speed ≠ frame timing: 2× drops every other frame so
+             the same motion plays in half the time, while the fps/ms
+             fields above still control how the surviving frames tick.
+             Stored as `speed` on the preset; the encoder clamps 0.1–10. -->
+        <label title="Retimes the clip: 2× plays the same motion twice as fast by dropping frames (output duration halves). Frame timing above still applies to the result. Works best with FPS set — without it, retimed output lands on 30 fps.">
+          Playback speed
+        </label>
+        {@render speedSelect()}
+        {#if (preset.speed ?? 1) !== 1}
+          <span class="hint">
+            {preset.speed}× — same motion in {preset.speed! > 1 ? "less" : "more"} time; frames are {preset.speed! > 1 ? "dropped" : "duplicated"} to fit
+          </span>
         {/if}
-      </span>
-    </div>
+      </div>
+    {:else if preset.format !== "image"}
+      <!-- FPS is meaningless on still-image output; hide it instead of
+           leaving a confusing always-empty field on image presets. -->
+      <div>
+        <label>FPS</label>
+        <input
+          type="number"
+          value={preset.fps ?? ""}
+          onchange={(e) => commitIntOrNull(e, 1, 240, (v) => (preset.fps = v))}
+          placeholder="keep source"
+        />
+      </div>
+    {/if}
     <div>
-      <!-- Playback speed ≠ frame timing: 2× drops every other frame so
-           the same motion plays in half the time, while the fps/ms
-           fields above still control how the surviving frames tick.
-           Stored as `speed` on the preset; the encoder clamps 0.1–10. -->
-      <label title="Retimes the clip: 2× plays the same motion twice as fast by dropping frames (output duration halves). Frame timing above still applies to the result. Works best with FPS set — without it, retimed output lands on 30 fps.">
-        Playback speed
-      </label>
+      <label>Crop</label>
       <select
-        value={String(preset.speed ?? 1)}
+        value={preset.crop ?? ""}
         onchange={(e) => {
-          const v = parseFloat((e.currentTarget as HTMLSelectElement).value);
-          preset.speed = !Number.isFinite(v) || v === 1 ? null : v;
+          const v = (e.currentTarget as HTMLSelectElement).value;
+          preset.crop = (v === "" ? null : v) as any;
         }}
       >
-        <option value="0.5">0.5× (slow motion)</option>
-        <option value="1">1× (normal)</option>
-        <option value="1.5">1.5×</option>
-        <option value="2">2×</option>
-        <option value="3">3×</option>
-        <option value="4">4×</option>
-        <option value="6">6×</option>
-        <option value="8">8×</option>
+        <option value="">None</option>
+        <option value="16:9">16:9 (horizontal)</option>
+        <option value="9:16">9:16 (vertical)</option>
+        <option value="1:1">1:1 (square)</option>
+        <option value="4:3">4:3</option>
       </select>
-      {#if (preset.speed ?? 1) !== 1}
-        <span class="hint">
-          {preset.speed}× — same motion in {preset.speed! > 1 ? "less" : "more"} time; frames are {preset.speed! > 1 ? "dropped" : "duplicated"} to fit
-        </span>
-      {/if}
     </div>
-  {:else if preset.format !== "image"}
-    <!-- FPS is meaningless on still-image output; hide it instead of
-         leaving a confusing always-empty field on image presets. -->
-    <div>
-      <label>FPS</label>
-      <input
-        type="number"
-        value={preset.fps ?? ""}
-        onchange={(e) => commitIntOrNull(e, 1, 240, (v) => (preset.fps = v))}
-        placeholder="keep source"
-      />
-    </div>
-  {/if}
-  <div>
-    <label>Crop</label>
-    <select
-      value={preset.crop ?? ""}
-      onchange={(e) => {
-        const v = (e.currentTarget as HTMLSelectElement).value;
-        preset.crop = (v === "" ? null : v) as any;
-      }}
-    >
-      <option value="">None</option>
-      <option value="16:9">16:9 (horizontal)</option>
-      <option value="9:16">9:16 (vertical)</option>
-      <option value="1:1">1:1 (square)</option>
-      <option value="4:3">4:3</option>
-    </select>
-  </div>
-  {#if preset.format !== "image" && preset.format !== "prores"}
-    <!-- Target-size logic is video-specific (computes bitrate or
-         re-encodes at smaller widths). For images, file size is
-         driven by codec quality which is set explicitly below.
-         ProRes has no bitrate dial at all — size falls out of the
-         profile and the resolution — so the field would be a lie. -->
+    {#if preset.format !== "image" && preset.format !== "prores"}
+      <!-- Target-size logic is video-specific (computes bitrate or
+           re-encodes at smaller widths). For images, file size is
+           driven by codec quality which is set explicitly below.
+           ProRes has no bitrate dial at all — size falls out of the
+           profile and the resolution — so the field would be a lie. -->
+      <div class="full">
+        <label title="A ceiling, not a goal: clips that already fit keep their normal quality and size. When a clip would go over, MP4 and WebM bitrate is held down to fit and GIF width is scaled down until it does.">
+          Target max size (MB) — auto-adjusts quality / width
+        </label>
+        <input
+          type="number"
+          min="1"
+          step="1"
+          value={preset.target_max_mb ?? ""}
+          onchange={(e) => commitIntOrNull(e, 1, 100000, (v) => (preset.target_max_mb = v))}
+          placeholder="no limit"
+        />
+      </div>
+    {/if}
     <div class="full">
-      <label title="Leave blank for quality-based encoding. When set, MP4 bitrate is computed from clip duration; GIF width is iteratively scaled down until output fits.">
-        Target max size (MB) — auto-adjusts quality / width
-      </label>
-      <input
-        type="number"
-        min="1"
-        step="1"
-        value={preset.target_max_mb ?? ""}
-        onchange={(e) => commitIntOrNull(e, 1, 100000, (v) => (preset.target_max_mb = v))}
-        placeholder="no limit"
-      />
-    </div>
-  {/if}
-  <div class="full">
-    <label class="inline">
-      <input
-        type="checkbox"
-        checked={preset.grayscale ?? false}
-        onchange={(e) => {
-          preset.grayscale = (e.currentTarget as HTMLInputElement).checked;
-        }}
-      />
-      Greyscale (desaturate output)
-    </label>
-  </div>
-  {#if preset.format !== "image"}
-    <!-- Frame-number burn-in is meaningless on a still — there's only
-         one frame, and "1" stamped on every output is noise. -->
-    <div class="full">
-      <label class="inline" title="Burns the frame number in the top-left corner using Consolas.">
+      <label class="inline">
         <input
           type="checkbox"
-          checked={preset.timecode ?? false}
+          checked={preset.grayscale ?? false}
           onchange={(e) => {
-            preset.timecode = (e.currentTarget as HTMLInputElement).checked;
+            preset.grayscale = (e.currentTarget as HTMLInputElement).checked;
           }}
         />
-        Burn-in frame number (timecode)
+        Greyscale (desaturate output)
       </label>
     </div>
+    {#if preset.format !== "image"}
+      <!-- Frame-number burn-in is meaningless on a still — there's only
+           one frame, and "1" stamped on every output is noise. -->
+      <div class="full">
+        <label class="inline" title="Burns the frame number in the top-left corner using Consolas.">
+          <input
+            type="checkbox"
+            checked={preset.timecode ?? false}
+            onchange={(e) => {
+              preset.timecode = (e.currentTarget as HTMLInputElement).checked;
+            }}
+          />
+          Burn-in frame number (timecode)
+        </label>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -424,17 +491,63 @@
       Audio is written as uncompressed PCM.
     </p>
   </div>
-{:else}
-  <h4 class="subhead">MP4 options</h4>
+{:else if preset.format === "audio"}
+  <h4 class="subhead">Audio options</h4>
   <div class="grid">
     <div>
-      <label>CRF (quality, lower = better)</label>
+      <label>Codec</label>
+      <select
+        value={preset.audio_codec ?? "mp3"}
+        onchange={(e) => {
+          preset.audio_codec = (e.currentTarget as HTMLSelectElement).value as AudioCodec;
+        }}
+      >
+        <option value="mp3">MP3</option>
+        <option value="m4a">M4A (AAC)</option>
+        <option value="wav">WAV (uncompressed)</option>
+        <option value="flac">FLAC (lossless)</option>
+      </select>
+    </div>
+    {#if preset.audio_codec !== "wav" && preset.audio_codec !== "flac"}
+      {@render audioBitrate("192k")}
+    {/if}
+    <div>
+      <label title="Voices and music keep their pitch.">Playback speed</label>
+      {@render speedSelect()}
+    </div>
+    <p class="note full">
+      Works on audio files and on videos with sound. Title and artist are kept.
+    </p>
+  </div>
+{:else}
+  <h4 class="subhead">{preset.format === "webm" ? "WebM" : "MP4"} options</h4>
+  <div class="grid">
+    {#if preset.format === "mp4"}
+      <div class="full">
+        <label>Video codec</label>
+        <select
+          value={preset.video_codec ?? "h264"}
+          onchange={(e) => {
+            const v = (e.currentTarget as HTMLSelectElement).value as VideoCodec;
+            switchScale(() => (preset.video_codec = v));
+          }}
+        >
+          <option value="h264">H.264 — plays everywhere</option>
+          <option value="hevc">HEVC (H.265) — smaller files, newer players</option>
+          <option value="av1">AV1 — smallest files, slowest to make</option>
+        </select>
+      </div>
+    {/if}
+    <div>
+      <label title="Each codec has its own scale, so the same number means something different in each. {crf.default} is a good starting point here.">
+        CRF (0–{crf.max}, lower = better)
+      </label>
       <input
         type="number"
         min="0"
-        max="51"
-        value={preset.crf ?? 23}
-        onchange={(e) => commitInt(e, 0, 51, 23, (v) => (preset.crf = v))}
+        max={crf.max}
+        value={preset.crf ?? crf.default}
+        onchange={(e) => commitInt(e, 0, crf.max, crf.default, (v) => (preset.crf = v))}
       />
     </div>
     <div>
@@ -463,19 +576,10 @@
         placeholder="e.g. 2M (overrides CRF)"
       />
     </div>
-    <div>
-      <label>Audio bitrate</label>
-      <input
-        type="text"
-        value={preset.audio_bitrate ?? ""}
-        oninput={(e) => {
-          const v = (e.currentTarget as HTMLInputElement).value;
-          preset.audio_bitrate = v === "" ? null : v;
-        }}
-        placeholder="128k"
-      />
-    </div>
-    {#if platform === "windows"}
+    {@render audioBitrate("128k")}
+    {#if preset.format === "webm"}
+      <p class="note full">Transparency is kept when the source has it.</p>
+    {:else if platform === "windows"}
       <div class="full">
         <label class="inline">
           <input
@@ -485,7 +589,7 @@
               preset.use_cuda = (e.currentTarget as HTMLInputElement).checked;
             }}
           />
-          Use NVIDIA NVENC (h264_nvenc) if available
+          Use the NVIDIA GPU (NVENC) if available
         </label>
       </div>
     {/if}

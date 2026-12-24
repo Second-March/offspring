@@ -23,6 +23,48 @@ pub enum Format {
     /// `yuv420p`, which discards the alpha channel of an RGBA render.
     /// The 4444 profiles keep it.
     ProRes,
+    /// VP9 + Opus in a WebM container. The web's answer to ProRes 4444:
+    /// a small file that keeps the alpha channel when the source has one.
+    Webm,
+    /// Sound only, from an audio file or from a video's soundtrack. The
+    /// encoder and extension come from `Preset.audio_codec`; of the video
+    /// fields only `speed` applies.
+    Audio,
+}
+
+/// Video codec for `Format::Mp4`. Each has its own CRF scale, so the UI
+/// re-ranges the quality field to match.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    H264,
+    /// H.265. About a third smaller than H.264 for the same picture.
+    Hevc,
+    /// Smaller again, but slow to encode and only recent players open it.
+    Av1,
+}
+
+/// Encoder for `Format::Audio`. `audio_bitrate` applies to the lossy two.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioCodec {
+    Mp3,
+    /// AAC.
+    M4a,
+    Wav,
+    Flac,
+}
+
+impl AudioCodec {
+    /// Filename extension for the encoded output.
+    pub fn ext(&self) -> &'static str {
+        match self {
+            AudioCodec::Mp3 => "mp3",
+            AudioCodec::M4a => "m4a",
+            AudioCodec::Wav => "wav",
+            AudioCodec::Flac => "flac",
+        }
+    }
 }
 
 /// ProRes quality tier. The wire values are the familiar Apple names;
@@ -181,22 +223,38 @@ pub enum GifLoopMode {
 ///   `mci` mode). Genuinely synthesises in-between frames, which is
 ///   what makes a slow-motion clip look smooth instead of stuttery.
 ///   Very slow, and can smear on fast cuts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum SpeedInterp {
+    #[default]
     Drop,
     Blend,
     Motion,
 }
 
-impl SpeedInterp {
-    /// Parse the wire value the frontend sends. Anything unrecognised
-    /// falls back to `Drop` — the cheapest, least surprising mode.
-    pub fn from_wire(s: &str) -> Self {
-        match s {
-            "blend" => SpeedInterp::Blend,
-            "motion" => SpeedInterp::Motion,
-            _ => SpeedInterp::Drop,
-        }
+/// What the Modify tool pads the short side with to make a square.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SquareFill {
+    Black,
+    White,
+    /// Images only, and only the formats that can store it; the encoder
+    /// treats it as black anywhere else.
+    Transparent,
+}
+
+/// The parts of a clip the Modify tool keeps, as half-open frame ranges.
+/// The exact source rate comes along so the sound can be cut at the same
+/// points as the picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeepFrames {
+    pub ranges: Vec<(u64, u64)>,
+    pub fps: f64,
+}
+
+impl KeepFrames {
+    pub fn seconds(&self) -> f64 {
+        self.ranges.iter().map(|(a, b)| b - a).sum::<u64>() as f64 / self.fps
     }
 }
 
@@ -217,6 +275,13 @@ pub struct Preset {
     pub fps: Option<u32>,
     #[serde(default)]
     pub crop: Option<Crop>,
+    /// What to do when `width` AND `height` are set but the source has a
+    /// different shape. `None` / `true` fits it in the box and fills the
+    /// rest with black bars. `false` treats the box as a limit instead: no
+    /// bars, no enlarging, and the box turns on its side for portrait
+    /// sources. Means nothing with only one size set.
+    #[serde(default)]
+    pub pad: Option<bool>,
 
     // gif-specific
     #[serde(default)]
@@ -231,7 +296,13 @@ pub struct Preset {
     #[serde(default)]
     pub loop_mode: Option<GifLoopMode>,
 
-    // mp4-specific
+    // mp4 / webm
+    /// MP4 only. `None` means H.264, which is what every preset written
+    /// before this field existed encodes to.
+    #[serde(default)]
+    pub video_codec: Option<VideoCodec>,
+    /// Quality in the codec's own scale (H.264 / HEVC 0-51, AV1 and VP9
+    /// 0-63, lower is better). `None` is the codec's usual default.
     #[serde(default)]
     pub crf: Option<u32>,
     #[serde(default)]
@@ -242,6 +313,10 @@ pub struct Preset {
     pub audio_bitrate: Option<String>, // e.g. "96k"
     #[serde(default)]
     pub use_cuda: Option<bool>,
+
+    /// Audio-format only. `None` is treated as MP3.
+    #[serde(default)]
+    pub audio_codec: Option<AudioCodec>,
 
     // target maximum output size in MB (auto-adjusts quality/width)
     #[serde(default)]
@@ -324,12 +399,6 @@ pub struct Preset {
     /// regular progress events. Modify-dialog only.
     #[serde(skip)]
     pub modify_reverse: Option<bool>,
-    /// Replace the source file with the encoded output instead of
-    /// writing alongside it. Implemented as encode-to-temp then
-    /// atomic rename so a partial failure never corrupts the source.
-    /// Modify-dialog only.
-    #[serde(skip)]
-    pub modify_overwrite: Option<bool>,
     /// Drop the audio track from the output (`-an` in the MP4 branch,
     /// no-op for GIF/image which already have no audio). Modify-
     /// dialog only — surfaced as a "Remove audio" checkbox in the UI
@@ -345,9 +414,20 @@ pub struct Preset {
     #[serde(skip)]
     pub modify_rotate: Option<u32>,
 
+    /// Keep only these frames, before anything else runs. The Modify
+    /// dialog's trim and "cut out the middle" both end up here.
+    #[serde(skip)]
+    pub modify_keep: Option<KeepFrames>,
+    /// Flip every colour to its opposite. Modify-dialog only.
+    #[serde(skip)]
+    pub modify_invert: Option<bool>,
+    /// Pad the short side until the frame is square. Modify-dialog only.
+    #[serde(skip)]
+    pub modify_square: Option<SquareFill>,
+
     /// Trim the input to the half-open range [start, end) seconds
-    /// before any other filters run. Populated by the Modify
-    /// dialog's trim handles. Translates to `-ss <start>` and
+    /// before any other filters run. The fast path for a Modify trim
+    /// that is one continuous range (see `apply_trim`). Translates to `-ss <start>` and
     /// `-to <end>` placed BEFORE `-i <input>` so ffmpeg input-seeks
     /// and stops decoding at `end` — much cheaper than filter-based
     /// `trim=` which would decode the whole clip and discard.
@@ -359,9 +439,9 @@ pub struct Preset {
     /// Image inputs ignore these — there's nothing to trim on a
     /// single frame.
     #[serde(skip)]
-    pub modify_trim_start_sec: Option<f32>,
+    pub modify_trim_start_sec: Option<f64>,
     #[serde(skip)]
-    pub modify_trim_end_sec: Option<f32>,
+    pub modify_trim_end_sec: Option<f64>,
 
     /// Playback-speed multiplier. 1.0 (or `None`) leaves the clip
     /// alone, 2.0 makes it play twice as fast (half the duration),
@@ -402,6 +482,62 @@ pub struct Preset {
     // order in SendTo / UI
     #[serde(default)]
     pub order: u32,
+}
+
+/// Every knob off, so the built-in and per-tool presets only have to spell
+/// out what they set.
+impl Default for Preset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            format: Format::Mp4,
+            suffix: String::new(),
+            width: None,
+            height: None,
+            fps: None,
+            crop: None,
+            pad: None,
+            palette_colors: None,
+            dither: None,
+            bayer_scale: None,
+            loop_mode: None,
+            video_codec: None,
+            crf: None,
+            preset_speed: None,
+            video_bitrate: None,
+            audio_bitrate: None,
+            use_cuda: None,
+            audio_codec: None,
+            target_max_mb: None,
+            image_codec: None,
+            image_quality: None,
+            strip_metadata: None,
+            prores_profile: None,
+            grayscale: None,
+            timecode: None,
+            guides: None,
+            overlay: None,
+            crop_rect: None,
+            modify_flip_h: None,
+            modify_flip_v: None,
+            modify_reverse: None,
+            modify_remove_audio: None,
+            modify_rotate: None,
+            modify_keep: None,
+            modify_invert: None,
+            modify_square: None,
+            modify_trim_start_sec: None,
+            modify_trim_end_sec: None,
+            modify_speed: None,
+            speed: None,
+            modify_interp: None,
+            watermark: None,
+            icon: None,
+            order: 0,
+        }
+    }
 }
 
 /// Watermark composition spec carried by `Preset.watermark`. Populated
@@ -514,9 +650,8 @@ pub struct Settings {
     #[serde(default)]
     pub sendto_enabled: Option<bool>,
     /// Whether the Windows 11 modern (top-level) right-click menu should
-    /// carry Offspring. Requires registering an MSIX sparse package with
-    /// a self-signed cert; handled by `integration::modern_menu`. Off by
-    /// default because enabling it prompts the user for cert trust.
+    /// carry Offspring. Registers an MSIX sparse package; handled by
+    /// `integration::modern_menu`. Off by default.
     #[serde(default)]
     pub modern_menu_enabled: Option<bool>,
     /// When `true`, the modern menu shows TWO top-level entries
@@ -529,22 +664,6 @@ pub struct Settings {
     /// flat single-entry layout is what most users expect.
     #[serde(default)]
     pub modern_menu_split_layout: Option<bool>,
-    /// Color-management toggle. Off by default — keeps the existing
-    /// "trust ffmpeg's defaults" behaviour, which is fine for sRGB
-    /// sources going to sRGB-rendering targets (the 99% case). When
-    /// on:
-    ///   * MP4 outputs probe the input's color tags (BT.709 / BT.601
-    ///     / etc.) and pass them through via `-colorspace` etc., so
-    ///     downstream players don't have to guess.
-    ///   * HDR inputs (PQ / HLG) are auto tone-mapped to BT.709 SDR
-    ///     via the `zscale` filter. Requires libzimg in the ffmpeg
-    ///     build — the bundled gyan.dev "essentials" build includes
-    ///     it; user-supplied minimal builds may not.
-    ///   * Image outputs preserve embedded ICC profiles (overrides
-    ///     `strip_metadata` for image presets — you can't keep ICC
-    ///     while wiping metadata).
-    #[serde(default)]
-    pub color_management: Option<bool>,
     /// macOS only. Tracks whether the user has seen the one-time
     /// onboarding hint that explains how to enable the Offspring
     /// entry under System Settings → Keyboard → Services. macOS
@@ -787,29 +906,6 @@ impl Default for MakeSquareFillMode {
     fn default() -> Self {
         Self::Transparent
     }
-}
-
-/// Last-used Trim dialog values, persisted to `trim_last.json` so the
-/// dialog reopens with the user's previous numbers instead of zeros.
-/// Mirrors the `custom_last.json` pattern.
-///
-/// `remove_from` / `remove_to` are an optional middle-range cut: when
-/// both are `Some` and `to >= from`, the encoder excises that frame
-/// range (inclusive both ends) from each input in addition to whatever
-/// `start_frames`/`end_frames` strip from the ends. They're `Option`
-/// rather than 0-as-disabled because frame 0 is a legitimate range
-/// boundary — we need a way to say "no middle cut" that isn't "the
-/// user picked frame 0 to frame 0".
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct TrimLast {
-    #[serde(default)]
-    pub start_frames: u32,
-    #[serde(default)]
-    pub end_frames: u32,
-    #[serde(default)]
-    pub remove_from: Option<u32>,
-    #[serde(default)]
-    pub remove_to: Option<u32>,
 }
 
 /// Side-by-side A/B compare: stack N selected files horizontally into
@@ -1105,8 +1201,9 @@ pub fn load_custom_last() -> Result<Preset> {
         return Ok(crate::defaults::default_custom());
     }
     let raw = std::fs::read_to_string(&path)?;
-    let p: Preset = serde_json::from_str(&raw)?;
-    Ok(p)
+    // Only a convenience, so a damaged file means starting from the
+    // defaults. As an error it left the Custom dialog on "Loading…".
+    Ok(serde_json::from_str(&raw).unwrap_or_else(|_| crate::defaults::default_custom()))
 }
 
 pub fn save_custom_last(p: &Preset) -> Result<()> {
@@ -1115,18 +1212,69 @@ pub fn save_custom_last(p: &Preset) -> Result<()> {
     write_json_atomic(&path, &json)
 }
 
-pub fn load_trim_last() -> Result<TrimLast> {
-    let path = paths::trim_last_path()?;
-    if !path.exists() {
-        return Ok(TrimLast::default());
-    }
-    let raw = std::fs::read_to_string(&path)?;
-    let t: TrimLast = serde_json::from_str(&raw).unwrap_or_default();
-    Ok(t)
-}
+/// Someone updating from 0.5.5 brings the files it wrote. The fixtures are
+/// what a fresh 0.5.5 install saves.
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use serde_json::Value;
 
-pub fn save_trim_last(t: &TrimLast) -> Result<()> {
-    let path = paths::trim_last_path()?;
-    let json = serde_json::to_string_pretty(t)?;
-    write_json_atomic(&path, &json)
+    const PRESETS: &str = include_str!("../testdata/presets-0.5.5.json");
+    const SETTINGS: &str = include_str!("../testdata/settings-0.5.5.json");
+
+    /// Everything in `old` that `new` lost or changed, as paths.
+    fn lost(old: &Value, new: &Value, at: &str, out: &mut Vec<String>) {
+        match (old, new) {
+            (Value::Object(old), Value::Object(new)) => {
+                for (key, value) in old {
+                    let at = format!("{at}/{key}");
+                    match new.get(key) {
+                        Some(now) => lost(value, now, &at, out),
+                        // Nothing was set, so nothing is lost.
+                        None if value.is_null() => {}
+                        None => out.push(at),
+                    }
+                }
+            }
+            (Value::Array(old), Value::Array(new)) if old.len() == new.len() => {
+                for (i, (old, new)) in old.iter().zip(new).enumerate() {
+                    lost(old, new, &format!("{at}/{i}"), out);
+                }
+            }
+            _ if old == new => {}
+            _ => out.push(at.to_string()),
+        }
+    }
+
+    fn check(presets: &str, settings: &str) {
+        let loaded: Vec<Preset> = serde_json::from_str(presets).expect("presets still load");
+        let (old, new) = (serde_json::from_str(presets).unwrap(), serde_json::to_value(&loaded).unwrap());
+        let mut out = Vec::new();
+        lost(&old, &new, "", &mut out);
+        assert!(out.is_empty(), "presets changed: {out:?}");
+
+        let loaded: Settings = serde_json::from_str(settings).expect("settings still load");
+        let (old, new) = (serde_json::from_str(settings).unwrap(), serde_json::to_value(&loaded).unwrap());
+        lost(&old, &new, "", &mut out);
+        // Trim is part of Modify now, and colours are always managed.
+        out.retain(|p| p != "/tools/trim" && p != "/color_management");
+        assert!(out.is_empty(), "settings changed: {out:?}");
+    }
+
+    #[test]
+    fn a_0_5_5_profile_survives_the_update() {
+        check(PRESETS, SETTINGS);
+    }
+
+    #[test]
+    fn so_does_a_customised_one() {
+        let presets = PRESETS.replacen("\"enabled\": true", "\"enabled\": false", 2);
+        let settings = SETTINGS
+            .replace("\"enabled\": true", "\"enabled\": false")
+            .replace("\"modern_menu_enabled\": null", "\"modern_menu_enabled\": true")
+            .replace("\"color_management\": null", "\"color_management\": true")
+            .replace("\"min_digits\": 4", "\"min_digits\": 3");
+        assert_ne!(settings, SETTINGS);
+        check(&presets, &settings);
+    }
 }

@@ -4,6 +4,7 @@
   import type { ToolMeta } from "$lib/tools";
   import type { ConfirmSpec } from "./ConfirmDialog.svelte";
   import { ensureTools, colorToHex } from "$lib/settingsUtils";
+  import OverlayPreview from "./OverlayPreview.svelte";
 
   let {
     tool,
@@ -30,90 +31,25 @@
 
 <div class="editor-head">
   <h2 class="tool-title">{tool.name}</h2>
+  <span class="tiny">{tool.worksOn}</span>
 </div>
 
-{#if tool.media.kind === "video"}
-  <!-- Muted + loop + autoplay + playsinline is the "silent ambient
-       demo" combo every browser allows without a gesture. -->
-  <video class="tool-video" src={tool.media.src} autoplay muted loop playsinline></video>
-{:else}
-  <img class="tool-video" src={tool.media.src} alt={tool.media.alt} />
-{/if}
-
-{#each tool.paragraphs as p (p)}
+{#each tool.text as p (p)}
   <!-- eslint-disable-next-line svelte/no-at-html-tags — trusted house copy from $lib/tools.ts -->
   <p class="muted">{@html p}</p>
 {/each}
-{#each tool.notes as n (n)}
-  <!-- eslint-disable-next-line svelte/no-at-html-tags — trusted house copy from $lib/tools.ts -->
-  <p class="muted tiny">{@html n}</p>
-{/each}
 
-{#if tool.id === "sequence"}
-  <div class="fields tool-fields">
-    <label class="inline">
-      <input
-        type="checkbox"
-        checked={settings.tools?.sequence.enabled ?? true}
-        onchange={(e) => {
-          const v = (e.currentTarget as HTMLInputElement).checked;
-          change(() => (settings.tools!.sequence.enabled = v));
-        }}
-      />
-      <span>Auto-detect image sequences on right-click</span>
-    </label>
+{#if tool.id === "overlay" && settings.tools?.overlay}
+  <OverlayPreview overlay={settings.tools.overlay} />
+{:else if tool.media?.kind === "video"}
+  <!-- Muted + loop + autoplay + playsinline is the "silent ambient
+       demo" combo every browser allows without a gesture. -->
+  <video class="tool-video" src={tool.media.src} autoplay muted loop playsinline></video>
+{:else if tool.media}
+  <img class="tool-video" src={tool.media.src} alt={tool.media.alt} />
+{/if}
 
-    <label class="field">
-      <span>Minimum number padding digits (e.g. File_0001.png has 4 padding digits)</span>
-      <input
-        type="number"
-        min="1"
-        max="10"
-        value={settings.tools?.sequence.min_digits ?? 4}
-        onchange={(e) => {
-          const v = parseInt((e.currentTarget as HTMLInputElement).value, 10);
-          if (Number.isFinite(v) && v >= 1 && v <= 10) {
-            change(() => (settings.tools!.sequence.min_digits = v));
-          }
-        }}
-      />
-      <span class="muted tiny">
-        Files ending in fewer zero-padded digits than this are treated
-        as standalone images, not sequences. Default 4 matches the VFX
-        convention (<code>_0001</code>) and filters out version tags
-        like <code>v01</code>.
-      </span>
-    </label>
-
-    <label class="field">
-      <span>Default FPS</span>
-      <select
-        value={String(settings.tools?.sequence.default_fps ?? 24)}
-        onchange={(e) => {
-          const v = parseFloat((e.currentTarget as HTMLSelectElement).value);
-          if (Number.isFinite(v) && v > 0) {
-            change(() => (settings.tools!.sequence.default_fps = v));
-          }
-        }}
-      >
-        <option value="23.976">23.976 (film / NTSC)</option>
-        <option value="24">24 (film)</option>
-        <option value="25">25 (PAL)</option>
-        <option value="29.97">29.97 (NTSC)</option>
-        <option value="30">30</option>
-        <option value="48">48</option>
-        <option value="50">50</option>
-        <option value="59.94">59.94</option>
-        <option value="60">60</option>
-      </select>
-      <span class="muted tiny">
-        Used when a preset doesn't specify its own FPS — so a
-        sequence→MP4 through a size-based preset plays at the right
-        rate. GIF presets typically set their own FPS and ignore this.
-      </span>
-    </label>
-  </div>
-{:else if tool.id === "overlay"}
+{#if tool.id === "overlay"}
   <div class="fields tool-fields">
     <label class="inline">
       <input
@@ -207,7 +143,7 @@
             >
               <option value="none">None</option>
               <option value="filename">Filename</option>
-              <option value="timecode">Timecode</option>
+              <option value="timecode">Frame number</option>
               <option value="custom">Custom 1…</option>
               <option value="custom2">Custom 2…</option>
             </select>
@@ -324,11 +260,8 @@
 
     {#if settings.tools?.overlay.watermark_enabled ?? false}
       <p class="muted tiny indent">
-        Composites a PNG / WebP / TIFF over every frame, scaled to the
-        clip's full resolution. Designed for full-canvas overlays (logo /
-        branding / signature baked into a transparent 1080p / 4K PNG
-        that's the whole frame). JPEG isn't accepted — it has no alpha
-        channel.
+        Stretched over the whole frame, so use a transparent PNG, WebP or TIFF
+        made at the clip's shape.
       </p>
       <div class="row watermark-row indent">
         <input
@@ -392,13 +325,13 @@
           change(() => (settings.tools!.invert.clamp = v));
         }}
       />
-      <span><strong>Clamp to 0/255</strong> — every channel becomes pure black, pure white, or fully transparent / opaque. Off by default; turn on for binary masks.</span>
+      <span>Force pure black and white, for masks that have picked up grey edges</span>
     </label>
   </div>
 {:else if tool.id === "make_square"}
   <div class="fields tool-fields">
     <label class="field">
-      <span><strong>Fill</strong> — what to put in the new pixels</span>
+      <span>Fill the new area with</span>
       <select
         value={settings.tools?.make_square?.fill_mode ?? "transparent"}
         onchange={(e) => {
@@ -406,8 +339,8 @@
           change(() => (settings.tools!.make_square.fill_mode = v));
         }}
       >
-        <option value="transparent">Transparent (PNG / WebP / AVIF; JPEG inputs become PNG)</option>
-        <option value="edge_color">Edge color (sampled from top-left pixel)</option>
+        <option value="transparent">Transparency (JPEG and AVIF files are saved as PNG)</option>
+        <option value="edge_color">The colour of the top left pixel</option>
       </select>
     </label>
   </div>
@@ -417,9 +350,9 @@
   .editor-head {
     display: flex;
     justify-content: space-between;
-    align-items: center;
+    align-items: baseline;
     gap: 12px;
-    margin-bottom: 2px;
+    margin-bottom: 10px;
   }
   .tool-title {
     margin: 0;
@@ -434,14 +367,13 @@
     width: 100%;
     max-width: 480px;
     height: auto;
-    margin: 16px auto 12px;
-    border-radius: 4px;
+    margin: 4px auto 0;
+    border-radius: var(--r-md);
     background: #000;
-    box-shadow: 0 1px 10px rgba(0, 0, 0, 0.25);
   }
-  /* Paragraph rhythm replaces the old hand-placed <br> spacers. */
   p {
     margin: 0 0 12px;
+    max-width: 64ch;
   }
   p.tiny {
     margin-bottom: 10px;

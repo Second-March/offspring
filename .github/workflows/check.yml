@@ -11,7 +11,13 @@
 # codebase is `#[cfg]`-gated. A Linux-only Rust check compiles neither
 # integration/context_menu.rs (Windows registry) nor
 # integration/services_mac.rs (objc2 NSServices) — i.e. exactly the code
-# the last two releases changed. So Rust is checked on both targets.
+# the last two releases changed. So Rust is checked on both targets:
+# Windows here, macOS by `tools/mac-ci.sh` on a Mac of our own, which shows
+# up on the pull request as "Rust (macOS)". GitHub's Macs were out of stock
+# often enough that the check timed out without running, and a self-hosted
+# runner is not an option for a public repo: any pull request could run its
+# code on it. The price: a pull request from a fork has no macOS result until
+# someone has read it and run the script with `--reviewed`.
 #
 # Deliberately NOT gated on:
 #   * `cargo fmt --check` — the tree isn't rustfmt-clean today and
@@ -23,8 +29,7 @@ name: Check
 
 # Triggers are deliberately non-overlapping. `push` on a branch plus
 # `pull_request` would both fire for every push to an open PR, running
-# the whole matrix twice — and Windows/macOS runner minutes bill at 2x
-# and 10x the Linux rate. So: branch work is covered by `pull_request`,
+# every job twice. So: branch work is covered by `pull_request`,
 # and `push` covers only main, which `pull_request` never sees.
 #
 # main is worth checking even though release.yml also builds it —
@@ -66,20 +71,8 @@ jobs:
         run: npm run build
 
   rust:
-    name: Rust (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            name: windows
-            # shell-ext is Windows-only (COM shell extension) so it only
-            # builds in this leg of the matrix.
-            shell_ext: true
-          - os: macos-latest
-            name: macos
-            shell_ext: false
+    name: Rust (windows)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -109,7 +102,6 @@ jobs:
       # = "studio")]`. It has broken independently of the standard build
       # before, so check it too.
       - name: cargo check (studio variant)
-        if: matrix.shell_ext
         working-directory: src-tauri
         run: cargo check --all-targets --features studio
 
@@ -122,7 +114,17 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --all-targets
 
-      - name: cargo check (shell-ext)
-        if: matrix.shell_ext
+      # A runner is a clean Windows, which a development PC is not: up to
+      # 0.5.5 the menu could not be switched on on any PC but ours.
+      - name: Windows 11 menu packages match their manifest
+        shell: pwsh
+        run: ./installer/msix/build-msix.ps1
+      - name: Windows 11 menu packages register on a clean Windows
+        shell: powershell
+        run: ./installer/msix/test-register.ps1 -Dir installer/msix/signed
+
+      # Runs GetState against real shell item arrays; compiles everything
+      # `cargo check` used to.
+      - name: cargo test (shell-ext)
         working-directory: shell-ext
-        run: cargo check --all-targets
+        run: cargo test

@@ -14,15 +14,12 @@ const THRESHOLD = 4; // px of travel before a press becomes a drag
 const INTERACTIVE =
   'button, a, input, select, textarea, label, [role="button"], [role="tab"], [data-no-drag]';
 
-/** Svelte action. `enabled` should be true only when the window is
- *  actually frameless (Windows builds) — on macOS the native titlebar
- *  still owns dragging and a startDragging() from a header click would
- *  yank the window around. */
-export function windowDrag(node: HTMLElement, enabled: boolean) {
-  let on = enabled;
+/** Svelte action for whatever stands in for a titlebar. `maximize: false`
+ *  is for windows with a fixed size, like the progress toast. */
+export function windowDrag(node: HTMLElement, { maximize = true } = {}) {
 
   function onMouseDown(e: MouseEvent) {
-    if (!on || e.button !== 0) return;
+    if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest(INTERACTIVE)) return;
     const sx = e.clientX;
     const sy = e.clientY;
@@ -45,7 +42,7 @@ export function windowDrag(node: HTMLElement, enabled: boolean) {
   }
 
   function onDblClick(e: MouseEvent) {
-    if (!on) return;
+    if (!maximize) return;
     if ((e.target as HTMLElement).closest(INTERACTIVE)) return;
     getCurrentWindow().toggleMaximize().catch((err) => {
       console.warn("toggleMaximize failed (missing capability grant?):", err);
@@ -55,9 +52,6 @@ export function windowDrag(node: HTMLElement, enabled: boolean) {
   node.addEventListener("mousedown", onMouseDown);
   node.addEventListener("dblclick", onDblClick);
   return {
-    update(next: boolean) {
-      on = next;
-    },
     destroy() {
       node.removeEventListener("mousedown", onMouseDown);
       node.removeEventListener("dblclick", onDblClick);

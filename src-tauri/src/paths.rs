@@ -40,10 +40,6 @@ pub fn custom_last_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("custom_last.json"))
 }
 
-pub fn trim_last_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join("trim_last.json"))
-}
-
 pub fn settings_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("settings.json"))
 }
@@ -71,6 +67,26 @@ pub fn tmp_dir() -> Result<PathBuf> {
     let p = local_data_dir()?.join("tmp");
     std::fs::create_dir_all(&p).ok();
     Ok(p)
+}
+
+/// Delete scratch files left behind by earlier runs: preview stills (the
+/// Modify dialog shows them until it closes, so nothing else can) and
+/// whatever a crash or a killed process didn't get to clean up. A day's
+/// grace keeps anything a running encode might still be reading.
+pub fn clean_tmp_dir() {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = tmp_dir().and_then(|d| Ok(std::fs::read_dir(d)?)) else { return };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > MAX_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[allow(dead_code)]

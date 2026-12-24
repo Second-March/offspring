@@ -387,6 +387,10 @@ pub fn download_update(app: AppHandle, version: String, installer_url: String) -
 #[cfg(not(feature = "studio"))]
 #[tauri::command]
 pub fn install_update(version: String) -> Result<(), String> {
+    // Installing ends this process, and a running encode with it.
+    if crate::jobs::active() > 0 {
+        return Err("An encode is still running. Install the update once it has finished.".into());
+    }
     let path = installer_path(&version).map_err(|e| e.to_string())?;
     if !path.exists() {
         return Err(format!(

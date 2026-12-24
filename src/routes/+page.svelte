@@ -35,9 +35,6 @@
   // Tauri command that resolves in <10ms.
   let platform = $state<"windows" | "macos" | "linux">("windows");
   let isMac = $derived(platform === "macos");
-  // The frameless custom titlebar (drag region + window controls) only
-  // exists on Windows — macOS keeps its native chrome + traffic lights.
-  let frameless = $derived(platform === "windows");
   let tab = $state<"tools" | "presets">("presets");
   let showSettings = $state(false);
   let saving = $state(false);
@@ -714,7 +711,12 @@
         "All presets will be replaced with the built-in defaults. Your custom presets and edits will be permanently lost. This can't be undone.",
       confirmLabel: "Reset presets",
       onConfirm: async () => {
-        presets = await api.resetPresetsToDefaults();
+        try {
+          presets = await api.resetPresetsToDefaults();
+        } catch (err) {
+          saveError = String(err);
+          return;
+        }
         // The backend just wrote this state — mark it saved so the
         // auto-save effect doesn't immediately re-save it.
         lastSavedJson = JSON.stringify(presets);
@@ -810,10 +812,10 @@
 {/if}
 
 <main class="shell">
-  <!-- The topbar doubles as the window titlebar on frameless (Windows)
-       builds: empty space drags the window, double-click maximises, and
-       the pill on the right carries minimize/maximize/close. -->
-  <header class="topbar" class:frameless use:windowDrag={frameless}>
+  <!-- The topbar is the titlebar: empty space drags the window and
+       double-click maximises. Windows gets our own controls on the right;
+       on a Mac the traffic lights float over the left end. -->
+  <header class="topbar" class:mac={isMac} use:windowDrag>
     <div class="brand">
       <img class="brand-mark" src="/favicon.png" alt="" draggable="false" />
       <div class="brand-text">
@@ -845,7 +847,7 @@
       {:else if savedTick > 0}
         <span class="tiny saved"><Neaticon name="check" /> Saved</span>
       {/if}
-      {#if frameless}
+      {#if !isMac}
         <WindowControls />
       {/if}
     </div>
@@ -972,8 +974,10 @@
             <button class="danger" onclick={() => deletePreset(selected!)}><Neaticon name="trash" /> Delete</button>
           </div>
         </div>
-        {#if !isMac}
-          <p class="muted tiny">Shortcut appears in right-click → Send To as <code>Offspring - {selected.name}.lnk</code></p>
+        {#if !selected.enabled}
+          <p class="muted tiny">Not in the right-click menu. Tick it in the list to add it.</p>
+        {:else if !isMac && settings.sendto_enabled}
+          <p class="muted tiny">Also listed under right-click → Send to.</p>
         {/if}
 
         <div class="fields">
@@ -1001,6 +1005,7 @@
     display: grid;
     grid-template-columns: 1fr auto 1fr;
     align-items: center;
+    min-height: 52px;
     padding: 8px 16px;
     border-bottom: 1px solid var(--c-border);
     background: var(--c-surface);
@@ -1009,6 +1014,8 @@
     -webkit-user-select: none;
     user-select: none;
   }
+  /* Room for the traffic lights. */
+  .topbar.mac .brand { margin-left: 76px; }
   .brand {
     display: flex;
     align-items: center;
@@ -1202,19 +1209,6 @@
     background: var(--c-surface);
     box-shadow: var(--shadow-ring);
   }
-  .fmt-tag {
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    padding: 1px 5px;
-    border-radius: 3px;
-    background: var(--c-surface-3);
-    color: var(--c-text-2);
-    flex: 0 0 auto;
-  }
-  .fmt-tag.gif { background: #FEF3C7; color: #92400E; }
-  .fmt-tag.mp4 { background: var(--c-primary-tint); color: #0D47A1; }
-  .fmt-tag.prores { background: #EDE9FE; color: #5B21B6; }
   .preset-name {
     flex: 1;
     font-size: var(--fs-14);

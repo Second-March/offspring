@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
   import * as api from "$lib/api";
+  import { windowDrag } from "$lib/windowDrag";
+  import Neaticon from "$lib/components/Neaticon.svelte";
   import type { ProgressEvent, Preset } from "$lib/types";
 
   let ev = $state<ProgressEvent | null>(null);
@@ -9,6 +11,13 @@
   let errored = $state(false);
   let errorMsg = $state<string | null>(null);
   let totalDone = $state(0);
+  // What the encoder last said it was doing. Progress ticks carry no
+  // message, so this keeps the line from flickering back to a default.
+  let status = $state("Starting…");
+  let lastOutput = $state("");
+  // What went wrong (or came out differently than asked), per file.
+  let problems = $state<{ file: string; message: string; failed: boolean }[]>([]);
+  const failures = $derived(problems.filter((p) => p.failed).length);
 
   // Step the mount lifecycle goes through. Surfaced in the UI while the
   // window is still in its pre-progress state so a stall is visibly
@@ -35,21 +44,28 @@
     errored && !!errorMsg && FFMPEG_MISSING_RE.test(errorMsg),
   );
 
-  // Grow the toast a little when we reveal the FFmpeg-missing flow so the
-  // download button + progress bar aren't cramped under a 140px window.
-  let didGrow = false;
+  // The window starts at the height of one progress line. Fit it to the
+  // content whenever there is more to show: an error to read, the FFmpeg
+  // download.
+  const WIDTH = 340;
+  const MIN_HEIGHT = 64;
+  let body = $state<HTMLElement | null>(null);
   $effect(() => {
-    if ((ffmpegMissing || dl.active) && !didGrow) {
-      didGrow = true;
-      void getCurrentWindow().setSize(new LogicalSize(420, 200));
-    }
+    // Everything that changes the height.
+    void [finished, needsReading, problems.length, dl.active, dl.done, dl.message, ffmpegMissing];
+    void tick().then(() => {
+      const height = Math.max(MIN_HEIGHT, Math.ceil(body?.offsetHeight ?? 0));
+      return getCurrentWindow().setSize(new LogicalSize(WIDTH, height));
+    }).catch(() => {});
   });
 
   // Auto-close delay after the finish event. Short enough to feel snappy,
-  // long enough to glimpse the "Done" tick.
-  const CLOSE_DELAY_MS = 1200;
-  const ERROR_CLOSE_DELAY_MS = 3000;
-  // Hard safety net: if nothing has happened for this long, close anyway.
+  // long enough to glimpse the "Done" tick. Only for clean runs: a window
+  // with an error or a warning in it stays until it's dismissed. It used
+  // to go after 3 seconds, taking the only explanation with it.
+  const CLOSE_DELAY_MS = 1500;
+  const needsReading = $derived(errored || problems.length > 0);
+  // Hard safety net: if nothing has happened for this long, give up.
   // Prevents the window from sitting there forever if the backend stalls
   // (e.g. FFmpeg command hung) or if encode-finished was missed somehow.
   const STALL_CLOSE_MS = 10 * 60 * 1000;
@@ -61,6 +77,10 @@
   // and drags the re-render along with it; as a plain `let` this is one
   // refactor away from a label that never updates.
   let didStart = $state(false);
+
+  function baseName(path: string): string {
+    return path.split(/[\\/]/).pop() || path;
+  }
 
   async function closeWindow() {
     // Try a graceful close first. If that fails — Tauri ACL rejection,
@@ -94,7 +114,9 @@
       errored = true;
       errorMsg = "Encoding appears to have stalled.";
       finished = true;
-      closeSoon(ERROR_CLOSE_DELAY_MS);
+      // This window is about to stop reporting on the job, so don't
+      // leave it running unseen.
+      api.cancelEncode().catch(() => {});
     }, STALL_CLOSE_MS);
   }
 
@@ -106,11 +128,7 @@
       clearTimeout(stallTimer);
       stallTimer = null;
     }
-    // If we can offer an inline fix (download FFmpeg), don't auto-close —
-    // let the user click the button. Otherwise auto-close as before.
-    if (!ffmpegMissing) {
-      closeSoon(errored ? ERROR_CLOSE_DELAY_MS : CLOSE_DELAY_MS);
-    }
+    if (!needsReading) closeSoon(CLOSE_DELAY_MS);
   }
 
   async function downloadFfmpeg() {
@@ -194,7 +212,7 @@
       // fire-and-forget; the actual ffmpeg kill happens inside ≤1s
       // on the Rust side regardless of whether this promise lands.
       void getCurrentWindow().onCloseRequested(() => {
-        if (didStart && !finished && !errored) {
+        if (didStart && !finished) {
           api.cancelEncode().catch(() => {});
         }
       });
@@ -202,12 +220,23 @@
       phase = "subscribing";
       // Subscribe first so we don't miss early events.
       await api.onProgress((e) => {
-        ev = e;
         armStallTimer();
-        if (e.stage === "error") {
-          errored = true;
-          errorMsg = e.message ?? errorMsg;
+        if (e.stage === "error" || e.stage === "warning") {
+          const failed = e.stage === "error";
+          if (failed) {
+            errored = true;
+            errorMsg = e.message ?? errorMsg;
+          }
+          problems.push({
+            file: baseName(e.input),
+            message: e.message ?? "Something went wrong.",
+            failed,
+          });
+          return;
         }
+        if (e.message && e.stage !== "done") status = e.message;
+        if (e.stage === "done" && e.message) lastOutput = baseName(e.message);
+        ev = e;
         // Fallback: if the very last file reports a per-file "done", schedule
         // a graceful close even if `encode-finished` never arrives. We give
         // the backend a short grace window to emit the real finished event.
@@ -220,94 +249,19 @@
       await api.onFinished((total) => finish(total));
 
       // Resolve pending preset + files and kick off.
-      // Modes:
-      //   - Preset (SendTo): pending preset_id is set; look it up in list.
-      //   - Custom:           pending custom_preset holds the full preset.
-      //   - Trim:             URL has ?mode=trim&start=N&end=M (the Trim
-      //                       dialog navigates here in-place after writing
-      //                       trim_last.json + stashing files).
       phase = "resolving preset";
       let files: string[] = [];
       let preset: Preset | undefined;
+      // The Compare grid dialog passes its two choices in the URL. Every
+      // other parameter travels with the window's job.
       const search = new URLSearchParams(window.location.search);
-      const isTrim = search.get("mode") === "trim";
-      const trimStart = Math.max(0, parseInt(search.get("start") ?? "0", 10) || 0);
-      const trimEnd = Math.max(0, parseInt(search.get("end") ?? "0", 10) || 0);
-      // Modify mode — driven by the in-place navigation from
-      // /modify/. Carries crop x/y/w/h plus flip/reverse/overwrite
-      // booleans. crop_w == 0 || crop_h == 0 means "no crop, only
-      // the other transforms" — backend special-cases that.
-      const isModifyFromUrl = search.get("mode") === "modify";
-      const modifyCropX = Math.max(0, parseInt(search.get("x") ?? "0", 10) || 0);
-      const modifyCropY = Math.max(0, parseInt(search.get("y") ?? "0", 10) || 0);
-      const modifyCropW = Math.max(0, parseInt(search.get("w") ?? "0", 10) || 0);
-      const modifyCropH = Math.max(0, parseInt(search.get("h") ?? "0", 10) || 0);
-      const modifyFlipH = search.get("fh") === "1";
-      const modifyFlipV = search.get("fv") === "1";
-      const modifyReverse = search.get("rev") === "1";
-      // "Remove audio" is its own transform — counts toward the
-      // any-transform validity check on the backend, so the dialog
-      // can dispatch it alone (no crop, no flip, no reverse).
-      const modifyRemoveAudio = search.get("ra") === "1";
-      // Clockwise rotation in degrees: 0 / 90 / 180 / 270. Any other
-      // value is treated as 0 server-side; we mirror that here so
-      // the any-transform check doesn't get fooled by junk URLs.
-      const rotateRaw = parseInt(search.get("rot") ?? "0", 10) || 0;
-      const modifyRotate = (rotateRaw === 90 || rotateRaw === 180 || rotateRaw === 270) ? rotateRaw : 0;
-      const modifyOverwrite = search.get("ow") === "1";
-      // Modify trim — values in seconds. 0 / 0 means "no trim";
-      // the backend treats anything <= 0 as None and skips the
-      // -ss / -to args entirely.
-      const modifyTrimStart = Math.max(0, parseFloat(search.get("ts") ?? "0") || 0);
-      const modifyTrimEnd = Math.max(0, parseFloat(search.get("te") ?? "0") || 0);
-      // Speed multiplier + interpolation mode. 1 means "no retime";
-      // the backend clamps to the same 0.1–10 range and ignores the
-      // interpolation mode when the speed is 1.
-      const speedRaw = parseFloat(search.get("sp") ?? "1");
-      const modifySpeed = Number.isFinite(speedRaw)
-        ? Math.min(10, Math.max(0.1, speedRaw))
-        : 1;
-      const interpRaw = search.get("it");
-      const modifyInterp: api.SpeedInterp =
-        interpRaw === "blend" || interpRaw === "motion" ? interpRaw : "drop";
-      // Compare-grid mode — set when the /compare-grid/ dialog
-      // reshapes its own webview into the progress route. URL carries
-      // cols + layout; files are stashed via prepareCompareGridEncode
-      // before the navigation.
-      const isCompareGridFromUrl = search.get("mode") === "compare-grid";
+      const isCompareGrid = search.get("mode") === "compare-grid";
       const compareGridCols = Math.max(1, parseInt(search.get("cols") ?? "2", 10) || 2);
       const compareGridLayout: "grid" | "mosaic" =
         search.get("layout") === "mosaic" ? "mosaic" : "grid";
-      // Optional middle-range cut. Both `from` and `to` must be present
-      // for the cut to take effect; missing or partial → no cut.
-      const fromParam = search.get("from");
-      const toParam = search.get("to");
-      const trimRemoveFrom = fromParam != null ? Math.max(0, parseInt(fromParam, 10) || 0) : null;
-      const trimRemoveTo = toParam != null ? Math.max(0, parseInt(toParam, 10) || 0) : null;
-      const [f, presetId, customPreset, allPresets, mergeFlag, grayscaleFlag, compareFlag, overlayFlag, invertFlag, makeSquareFlag] = await Promise.all([
-        api.getPendingFiles(),
-        api.getPendingPresetId(),
-        api.getPendingCustomPreset(),
-        api.listPresets(),
-        api.getPendingMerge(),
-        api.getPendingGrayscale(),
-        api.getPendingCompare(),
-        api.getPendingOverlay(),
-        api.getPendingInvert(),
-        api.getPendingMakeSquare(),
-      ]);
-      files = f;
-      const isMerge = mergeFlag === true;
-      const isGrayscale = grayscaleFlag === true;
-      const isCompare = compareFlag === true;
-      const isOverlay = overlayFlag === true;
-      const isInvert = invertFlag === true;
-      const isMakeSquare = makeSquareFlag === true;
-      if (presetId) {
-        preset = allPresets.find((p) => p.id === presetId);
-      } else if (customPreset) {
-        preset = customPreset;
-      }
+      const [job, allPresets] = await Promise.all([api.getPendingJob(), api.listPresets()]);
+      files = job.files;
+      preset = job.custom_preset ?? allPresets.find((p) => p.id === job.preset_id);
 
       if (files.length === 0) {
         // Nothing to do — close immediately so we don't leave a blank dialog.
@@ -315,70 +269,34 @@
         closeSoon(0);
         return;
       }
-      // Tool paths derive their own settings from the inputs, so they
-      // don't need a resolved preset.
-      const isTool = isMerge || isGrayscale || isCompare || isOverlay || isTrim || isInvert || isMakeSquare || isModifyFromUrl || isCompareGridFromUrl;
-      if (!isTool && !preset) {
+      const mode = isCompareGrid ? "compare-grid" : (job.tool ?? "encode");
+      // Tools derive their own settings from the inputs, so only a
+      // plain encode needs a resolved preset.
+      if (mode === "encode" && !preset) {
         errored = true;
-        errorMsg = `No preset was resolved (presetId=${presetId ?? "null"}, customPreset=${customPreset ? "present" : "null"}). The shortcut may be stale.`;
+        errorMsg = job.preset_id
+          ? `The preset "${job.preset_id}" no longer exists. The menu entry is out of date.`
+          : "No preset was chosen.";
         finish(0);
         return;
       }
-      if (isMerge && files.length < 2) {
+      if (mode === "merge" && files.length < 2) {
         errored = true;
         errorMsg = "Merge needs at least two files. Select two or more and try again.";
         finish(0);
         return;
       }
-      if (isCompare && files.length < 2) {
+      if (mode === "compare" && files.length < 2) {
         errored = true;
         errorMsg = "Compare needs at least two files. Select two or more and try again.";
         finish(0);
         return;
       }
-
-      // Mode resolution, most-explicit first.
-      //
-      // The `?mode=` parameter is set by the dialog that navigated us
-      // here THIS time, so it is unambiguous. The is* flags below it come
-      // from process-global "pending" state on the Rust side, which
-      // outlives the job that set it — so a leftover `pending_grayscale`
-      // used to be matched before `mode=modify` and quietly ran the wrong
-      // tool on the user's files. Explicit mode always wins.
-      const mode: string = isTrim
-        ? "trim"
-        : isCompareGridFromUrl
-          ? "compare-grid"
-          : isModifyFromUrl
-            ? "modify"
-            : isMerge
-              ? "merge"
-              : isGrayscale
-                ? "greyscale"
-                : isCompare
-                  ? "compare"
-                  : isOverlay
-                    ? "overlay"
-                    : isInvert
-                      ? "invert"
-                      : isMakeSquare
-                        ? "make-square"
-                        : "encode";
       phase = `starting ${mode}`;
       armStallTimer();
       didStart = true;
-      if (mode === "trim") {
-        // A trim job is valid if it strips ANY frames OR cuts a middle
-        // range. Both being absent means the user invoked the route
-        // directly without filling out the dialog.
-        const hasMiddle = trimRemoveFrom != null && trimRemoveTo != null && trimRemoveTo >= trimRemoveFrom;
-        if (trimStart === 0 && trimEnd === 0 && !hasMiddle) {
-          errored = true;
-          errorMsg = "Trim was started without any frames to remove. Open the Trim dialog and enter values.";
-          finish(0);
-          return;
-        }
-        await api.encodeTrim(files, trimStart, trimEnd, trimRemoveFrom, trimRemoveTo);
+      if (mode === "modify") {
+        await api.encodeModify(files);
       } else if (mode === "merge") {
         // Merge derives its own settings from the first file — no
         // preset is sent through the wire.
@@ -404,56 +322,10 @@
         await api.encodeInvert(files);
       } else if (mode === "make-square") {
         await api.encodeMakeSquare(files);
-      } else if (mode === "modify") {
-        // crop_w / crop_h == 0 is allowed — means "no crop, just the
-        // other transforms". Backend rejects only the case where
-        // EVERY transform is off.
-        const anyTransform =
-          (modifyCropW > 0 && modifyCropH > 0) ||
-          modifyFlipH ||
-          modifyFlipV ||
-          modifyReverse ||
-          modifyRemoveAudio ||
-          modifyRotate !== 0 ||
-          modifyTrimStart > 0 ||
-          modifyTrimEnd > 0 ||
-          Math.abs(modifySpeed - 1) > 0.001;
-        if (!anyTransform) {
-          errored = true;
-          errorMsg = "Modify was started without any transforms. Open the Modify dialog and pick at least one.";
-          finish(0);
-          return;
-        }
-        await api.encodeModify(
-          files,
-          modifyCropX, modifyCropY, modifyCropW, modifyCropH,
-          modifyFlipH, modifyFlipV, modifyReverse, modifyRemoveAudio, modifyRotate,
-          modifyTrimStart, modifyTrimEnd,
-          modifySpeed, modifyInterp,
-          modifyOverwrite,
-        );
       } else {
         await api.encode(files, preset!);
       }
-      phase = isTrim
-        ? "trimming"
-        : isMerge
-          ? "merging"
-          : isGrayscale
-            ? "greyscaling"
-            : isCompareGridFromUrl
-              ? "stacking grid"
-              : isCompare
-                ? "stacking"
-                : isOverlay
-                  ? "overlaying"
-                  : isInvert
-                    ? "inverting"
-                    : isMakeSquare
-                      ? "making square"
-                      : isModifyFromUrl
-                        ? "modifying"
-                        : "encoding";
+      phase = "encoding";
     } catch (err) {
       // Anything that throws — listen(), invoke() failure, serde rejection,
       // FFmpeg-not-found — lands here and surfaces to the user.
@@ -477,192 +349,190 @@
     // forget) — the user wants the window gone NOW, not after a
     // graceful shutdown. The cancel propagates inside ≤1s either
     // way; the window close happens immediately.
-    if (didStart && !finished && !errored) {
+    // One failed file doesn't end a batch, so `errored` says nothing
+    // about whether there is still something to cancel.
+    if (didStart && !finished) {
       try { await api.cancelEncode(); } catch { /* fire-and-forget */ }
     }
     void closeWindow();
   }
 </script>
 
-<main class="toast">
-  {#if finished}
-    <div class="state done">
-      <div class="mark" class:err={errored}>{errored ? "!" : "✓"}</div>
-      <div class="state-text">
-        <h2>
+<!-- No system titlebar on this window: the body drags it, and the ✕ is
+     the only control a toast needs. -->
+<main class="toast" use:windowDrag={{ maximize: false }}>
+  <div class="body" bind:this={body}>
+    {#if !finished}
+      <div class="line">
+        <span class="name" title={ev?.input}>{ev ? baseName(ev.input) : "Getting ready…"}</span>
+        <button class="x" onclick={close} aria-label="Close" title="Cancel"><Neaticon name="x" /></button>
+      </div>
+      <div class="line sub">
+        <span class="status">
+          {ev && ev.total_files > 1 ? `${ev.file_index} of ${ev.total_files} · ` : ""}{didStart ? status : `Preparing… (${phase})`}
+        </span>
+        <span class="pct">{ev?.percent != null ? Math.round(ev.percent * 100) + "%" : ""}</span>
+      </div>
+      <div class="bar">
+        <div
+          class="fill"
+          class:indet={ev?.percent == null}
+          style={ev?.percent != null ? `width: ${ev.percent * 100}%;` : ""}
+        ></div>
+      </div>
+    {:else}
+      <div class="line">
+        <span class="mark" class:err={errored} class:warn={!errored && needsReading}>
+          {#if needsReading}!{:else}<Neaticon name="check" />{/if}
+        </span>
+        <span class="name">
           {#if dl.done}
             FFmpeg installed
           {:else if ffmpegMissing}
             FFmpeg is missing
+          {:else if errored && totalDone > 1}
+            {failures} of {totalDone} files failed
           {:else if errored}
-            Finished with errors
+            That didn't work
+          {:else if needsReading}
+            Done, with a note
           {:else}
             Done
           {/if}
-        </h2>
-        <p class="muted">
-          {#if dl.done}
-            Re-send your files to finish the conversion.
-          {:else if ffmpegMissing}
-            Offspring needs FFmpeg (~80 MB) to convert. Download it now?
-          {:else if errored && errorMsg}
-            {errorMsg}
-          {:else}
-            {totalDone} file{totalDone === 1 ? "" : "s"} processed
-          {/if}
-        </p>
-
-        {#if ffmpegMissing && !dl.active && !dl.done}
-          <div class="actions-row">
-            <button class="primary" onclick={downloadFfmpeg}>Download FFmpeg</button>
-            <button class="ghost" onclick={close}>Later</button>
-          </div>
-        {:else if dl.active}
-          <div class="dl-progress">
-            <div class="row between">
-              <span class="tiny muted">
-                {dl.phase === "downloading" ? "Downloading…" :
-                 dl.phase === "extracting" ? "Extracting…" : dl.phase}
-              </span>
-              <span class="tiny muted">
-                {dl.percent != null ? Math.round(dl.percent) + "%" : ""}
-              </span>
-            </div>
-            <div class="bar">
-              <div
-                class="fill"
-                class:indet={dl.percent == null}
-                style={dl.percent != null ? `width: ${Math.round(dl.percent)}%;` : ""}
-              ></div>
-            </div>
-            {#if dl.message}<p class="tiny muted">{dl.message}</p>{/if}
-          </div>
-        {/if}
+        </span>
+        <button class="x" onclick={close} aria-label="Close" title="Close"><Neaticon name="x" /></button>
       </div>
-    </div>
-  {:else if ev}
-    <header>
-      <span class="tiny muted">FILE {ev.file_index} OF {ev.total_files}</span>
-      <button class="ghost tiny-btn" onclick={close} aria-label="Close">✕</button>
-    </header>
-    <div class="filename" title={ev.input}>
-      {ev.input.split(/[\\/]/).pop()}
-    </div>
-    <div class="bar">
-      <div
-        class="fill"
-        style="width: {ev.percent != null ? Math.round(ev.percent * 100) : 0}%;"
-      ></div>
-    </div>
-    <div class="row between">
-      <span class="tiny muted">{ev.stage === "palette" ? "Generating palette…" : ev.message ?? "Encoding"}</span>
-      <span class="tiny muted">{ev.percent != null ? Math.round(ev.percent * 100) + "%" : ""}</span>
-    </div>
-  {:else}
-    <p class="muted">{didStart ? "Starting…" : `Preparing… (${phase})`}</p>
-  {/if}
+      {#if dl.done}
+        <p class="sub indent">Send your files again to convert them.</p>
+      {:else if dl.active}
+        <div class="line sub indent">
+          <span class="status">{dl.phase === "extracting" ? "Unpacking FFmpeg…" : (dl.message ?? "Downloading FFmpeg…")}</span>
+          <span class="pct">{dl.percent != null ? Math.round(dl.percent) + "%" : ""}</span>
+        </div>
+        <div class="bar">
+          <div
+            class="fill"
+            class:indet={dl.percent == null}
+            style={dl.percent != null ? `width: ${dl.percent}%;` : ""}
+          ></div>
+        </div>
+      {:else if ffmpegMissing}
+        <p class="sub indent">Offspring needs it to convert anything. It's a one-time download of about 160 MB.</p>
+        <button class="primary indent" onclick={downloadFfmpeg}>Download FFmpeg</button>
+      {:else if needsReading}
+        <div class="problems" data-no-drag>
+          {#each problems as p}
+            <p><strong>{p.file}</strong> {p.message}</p>
+          {:else}
+            <p>{errorMsg}</p>
+          {/each}
+        </div>
+      {:else}
+        <p class="sub indent status">
+          {totalDone > 1 ? `${totalDone} files saved` : lastOutput || "Saved"}
+        </p>
+      {/if}
+    {/if}
+  </div>
 </main>
 
 <style>
   .toast {
-    padding: 10px 14px;
     height: 100vh;
-    box-sizing: border-box;
+    overflow: hidden;
+    background: var(--c-surface);
+    cursor: default;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  /* Sized by its content; the window is then fitted to it. */
+  .body {
+    position: relative;
+    min-height: 64px;
+    padding: 10px 8px 12px 14px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    background: var(--c-surface);
-    border: 1px solid var(--c-border);
+    align-items: stretch;
+    gap: 2px;
   }
-  header { display: flex; justify-content: space-between; align-items: center; }
-  .filename {
-    font-family: var(--font-display);
-    font-size: var(--fs-14);
+  .line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .name {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-13);
     font-weight: 600;
+    line-height: 22px;
     color: var(--c-text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .bar {
-    height: 6px;
-    background: var(--c-surface-3);
-    border-radius: 999px;
-    overflow: hidden;
-  }
-  .fill {
-    height: 100%;
-    background: var(--c-primary);
-    transition: width 200ms ease;
-  }
-  .row.between { display: flex; justify-content: space-between; }
-  .tiny-btn {
-    padding: 0 6px;
+  .sub { font-size: var(--fs-12); line-height: 18px; color: var(--c-text-3); padding-right: 6px; }
+  .status { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pct { font-variant-numeric: tabular-nums; }
+  .x {
+    width: 22px;
+    height: 22px;
     min-height: 0;
-    font-size: var(--fs-12);
-    background: transparent;
+    padding: 0;
     border: none;
-    color: var(--c-text-3);
+    background: transparent;
+    box-shadow: none;
+    color: var(--c-text-4);
   }
-  .tiny-btn:hover { color: var(--c-text); background: var(--c-surface-2); }
-  .state {
-    display: flex; align-items: flex-start; gap: 10px;
-    padding: 10px 2px;
-  }
-  .state-text { min-width: 0; flex: 1; }
-  .state-text p {
-    white-space: normal;
+  .x:hover { background: var(--c-surface-3); color: var(--c-text); }
+  .x :global(.neaticon) { width: 12px; height: 12px; }
+
+  /* Along the bottom edge, where it costs no height. */
+  .bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    background: var(--c-surface-3);
     overflow: hidden;
-    text-overflow: ellipsis;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    font-size: var(--fs-12);
   }
+  .fill { height: 100%; background: var(--c-primary); transition: width 200ms ease; }
+  .fill.indet { width: 35%; animation: slide 1.2s ease-in-out infinite; }
+  @keyframes slide {
+    0%   { transform: translateX(-100%); }
+    100% { transform: translateX(300%); }
+  }
+
   .mark {
-    width: 28px; height: 28px;
+    width: 18px;
+    height: 18px;
+    flex: none;
     border-radius: 50%;
     background: var(--c-success);
     color: #fff;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 16px;
-    font-weight: 700;
-    flex-shrink: 0;
-  }
-  .mark.err { background: var(--c-danger); }
-  .state h2 { font-size: var(--fs-16); margin-bottom: 1px; }
-
-  .actions-row {
     display: flex;
-    gap: 6px;
-    margin-top: 8px;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 700;
   }
-  .actions-row button { font-size: var(--fs-12); padding: 4px 12px; min-height: 0; }
+  .mark :global(.neaticon) { width: 11px; height: 11px; }
+  .mark.err { background: var(--c-danger); }
+  .mark.warn { background: var(--c-warning); }
+  .indent { margin-left: 26px; }
+  button.primary { align-self: flex-start; margin-top: 6px; }
 
-  .dl-progress {
-    margin-top: 8px;
+  /* ffmpeg errors run to many lines: scroll them, and let them be
+     selected so they can be pasted into a bug report. */
+  .problems {
+    max-height: 132px;
+    overflow-y: auto;
+    margin: 2px 6px 0 26px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
+    font-size: var(--fs-12);
+    color: var(--c-text-2);
+    cursor: text;
+    -webkit-user-select: text;
+    user-select: text;
   }
-  .dl-progress .bar {
-    height: 5px;
-    background: var(--c-surface-3);
-    border-radius: var(--r-pill);
-    overflow: hidden;
-  }
-  .dl-progress .fill {
-    height: 100%;
-    background: var(--c-primary);
-    transition: width 200ms ease;
-  }
-  .dl-progress .fill.indet {
-    width: 40%;
-    animation: slide 1.2s ease-in-out infinite;
-  }
-  @keyframes slide {
-    0%   { transform: translateX(-100%); }
-    100% { transform: translateX(250%); }
-  }
+  .problems p { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

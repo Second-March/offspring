@@ -14,7 +14,7 @@
 //!      calls `[provider openOffspringPicker:userData:error:]` on the
 //!      registered service provider — our class below.
 //!   4. We read the file paths off NSPasteboard and open the picker
-//!      window via the existing `open_pick_window` command, which
+//!      window via the existing `open_window_for` dispatch, which
 //!      stages files in app state for the route to consume.
 //!
 //! ## Registration timing
@@ -183,8 +183,11 @@ fn open_picker_for(paths: Vec<String>) {
         );
         return;
     };
-    if let Err(e) = crate::commands::open_pick_window(handle, paths) {
-        eprintln!("services_mac: open_pick_window failed: {e}");
+    if let Err(e) = crate::commands::open_window_for(
+        handle,
+        crate::pending::PendingJob::new(crate::pending::Action::Pick, paths),
+    ) {
+        eprintln!("services_mac: opening the picker failed: {e}");
     }
 }
 

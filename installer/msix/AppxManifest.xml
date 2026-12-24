@@ -16,14 +16,10 @@
     __DISPLAY_NAME__    — the label users see in the right-click menu
     __VERB_ID__         — desktop5:Verb Id (any unique string)
     __CLSID__           — both com:Class and desktop5:Verb point at it
-    __VERSION__         — package version, four-numeric (X.Y.Z.B)
 
-  __VERSION__ is a literal placeholder rather than a regex-replace over
-  the existing value on purpose. The old pattern was
-  `Version="\d+\.\d+\.\d+\.\d+"`, which is unanchored — it also matched
-  the `Version="10.0.19041.0"` *inside* `MinVersion=` on the
-  TargetDeviceFamily line below and rewrote the OS floor to the app's
-  own version, producing a manifest MakeAppx rejects.
+  Version is the package's own, not Offspring's: the packages are signed once
+  and shipped unchanged until something in here or in the icons changes. Raise
+  it with every such change (build-msix.ps1 insists), then sign again.
 
   The three variants live in the same source tree because they share
   every other field. Each one signs separately but with the same cert.
@@ -33,9 +29,10 @@
     7A8C = PRESETS_ROOT_CLSID ("Offspring Presets")
     7A8D = TOOLS_ROOT_CLSID   ("Offspring Tools")
 
-  Identity Name / Publisher are what Add-AppxPackage matches on — the
-  cert CN must match Publisher exactly, and changing either field
-  requires users to reinstall (Windows treats it as a new package).
+  Publisher must be the exact subject of the SSL.com certificate that signs
+  the packages. Windows builds a package's identity from Name + Publisher, so
+  changing either makes a NEW package: `modern_menu::sync` in the app removes
+  ours from any other publisher before it registers these.
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -50,8 +47,8 @@
 
   <Identity
     Name="__IDENTITY_NAME__"
-    Publisher="CN=Second March"
-    Version="__VERSION__"
+    Publisher="CN=Second March LTD, O=Second March LTD, L=London, C=GB"
+    Version="1.0.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capabilities for Offspring windows",
-  "windows": ["main", "custom", "progress", "trim", "modify", "compare-grid", "pick"],
+  "windows": ["main", "custom-*", "progress-*", "trim-*", "modify-*", "compare-grid-*", "pick-*"],
   "permissions": [
     "core:default",
     "core:event:allow-listen",

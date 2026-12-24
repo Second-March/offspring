@@ -26,16 +26,17 @@ mod grayscale;
 mod invert;
 mod launch;
 mod make_square;
+mod menu_rules;
 mod merge;
 mod modify;
 mod overlay;
 mod presets;
 mod presets_root;
 mod root;
+mod selection;
 mod settings;
 mod sub_enum;
 mod tools_root;
-mod trim;
 mod util;
 
 /// Class IDs exposed to Windows. Must match the values in the three

@@ -8,12 +8,14 @@ use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::*;
 
 use crate::launch;
+use crate::menu_rules::Entry;
 use crate::presets::{read_exe_path, Preset};
+use crate::selection;
 use crate::util::cotaskmem_wstr;
 
 /// Tag that picks which CLI verb `Invoke` spawns.
 enum Action {
-    Preset { id: String, icon: Option<String> },
+    Preset { id: String, icon: Option<String>, entry: Entry },
     Custom,
 }
 
@@ -30,6 +32,7 @@ impl ChildCommand {
             action: Action::Preset {
                 id: preset.id,
                 icon: preset.icon,
+                entry: Entry::for_preset(&preset.format),
             },
         }
     }
@@ -74,8 +77,12 @@ impl IExplorerCommand_Impl for ChildCommand_Impl {
         Ok(GUID::zeroed())
     }
 
-    fn GetState(&self, _items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        Ok(ECS_ENABLED.0 as u32)
+    fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
+        let entry = match self.action {
+            Action::Preset { entry, .. } => entry,
+            Action::Custom => Entry::Visual,
+        };
+        selection::state(items, entry)
     }
 
     fn Invoke(

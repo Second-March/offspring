@@ -7,7 +7,22 @@
    Older variable names are kept as aliases so existing components stay
    painted correctly without churn. */
 
-@import url("https://fonts.googleapis.com/css2?family=Funnel+Display:wght@300;400;500;600;700&family=Funnel+Sans:wght@300;400;500;600;700&family=Inconsolata:wght@400;500&display=swap");
+/* Bundled, not fetched. These used to be a Google Fonts @import, which the
+   app's own CSP blocks: the right typeface only ever showed on machines
+   that happened to have it installed, and every other PC and Mac got its
+   system font. OFL-1.1, see static/fonts/OFL-Funnel.txt. */
+@font-face {
+  font-family: "Funnel Sans";
+  font-weight: 300 800;
+  font-display: block;
+  src: url("/fonts/FunnelSans.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Funnel Display";
+  font-weight: 300 800;
+  font-display: block;
+  src: url("/fonts/FunnelDisplay.woff2") format("woff2");
+}
 
 :root {
   /* ---- Core palette --------------------------------------------------- */
@@ -65,11 +80,11 @@
 
   /* ---- Typography ----------------------------------------------------- */
   /* Funnel Display for display/headlines (weight 300 hero, 500 for UI display).
-     Funnel Sans for body/UI. Inconsolata for code. Positive letter-spacing
+     Funnel Sans for body/UI. The system's own mono for code. Positive letter-spacing
      inherited from the ElevenLabs system for an airy, precise feel. */
   --font-sans:    "Funnel Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-display: "Funnel Display", "Funnel Sans", system-ui, sans-serif;
-  --font-mono:    "Inconsolata", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --font-mono:    ui-monospace, "Cascadia Mono", Consolas, monospace;
   --font-serif:   var(--font-display); /* legacy alias */
 
   /* Letter-spacing — the ElevenLabs signature is a slight +track on display */

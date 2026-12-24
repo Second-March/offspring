@@ -51,6 +51,18 @@ echo  [1/3] Removing HKCU (per-user) keys...
 
 reg delete "HKCU\Software\Classes\*\shell\Offspring"                           /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Offspring.SubCommands"                       /f >nul 2>&1
+reg delete "HKCU\Software\Classes\*\shell\OffspringPresets"                     /f >nul 2>&1
+reg delete "HKCU\Software\Classes\*\shell\OffspringTools"                       /f >nul 2>&1
+reg delete "HKCU\Software\Classes\AllFilesystemObjects\shell\OffspringPresets"  /f >nul 2>&1
+reg delete "HKCU\Software\Classes\AllFilesystemObjects\shell\OffspringTools"    /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.Menu.Presets"                       /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.Menu.Presets.Several"               /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.Menu.Tools"                         /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.Menu.Tools.Several"                 /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.SubCommands.Presets"                /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.SubCommands.Presets.Several"        /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.SubCommands.Tools"                  /f >nul 2>&1
+reg delete "HKCU\Software\Classes\Offspring.SubCommands.Tools.Several"          /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Directory\shell\Offspring"                   /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Directory\Background\shell\Offspring"        /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Drive\shell\Offspring"                       /f >nul 2>&1

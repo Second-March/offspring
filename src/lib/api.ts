@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { Preset, Settings, FfmpegStatus, ProgressEvent, UpdateInfo, TrimLast } from "./types";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import type {
+  FfmpegStatus,
+  MediaInfo,
+  ModifySpec,
+  PendingJob,
+  Preset,
+  ProgressEvent,
+  Settings,
+  UpdateInfo,
+} from "./types";
 
 export const listPresets = () => invoke<Preset[]>("list_presets");
 /** Full save: writes presets.json AND rewrites shell integration
@@ -37,22 +47,17 @@ export function onFfmpegDownload(
 export const getCustomLast = () => invoke<Preset>("get_custom_last");
 export const saveCustomLast = (preset: Preset) => invoke<void>("save_custom_last", { preset });
 
-export const getTrimLast = () => invoke<TrimLast>("get_trim_last");
-export const saveTrimLast = (trim: TrimLast) => invoke<void>("save_trim_last", { trim });
-
 export const syncIntegrations = () => invoke<void>("sync_integrations");
 export const restartExplorer = () => invoke<void>("restart_explorer");
-/** Manual setup path for the Win11 modern right-click menu. Imports
- *  the shipped shell-extension cert into the current user's
- *  TrustedPeople store, then registers the MSIX package(s) for the
- *  active split-layout setting. Surfaced via a Settings button so
+/** Manual setup path for the Win11 modern right-click menu. Registers
+ *  the MSIX package(s) for the active split-layout setting. Surfaced via a Settings button so
  *  users who opted out at install time, or who are a second user on
  *  a shared PC, can opt in without re-running the installer. */
 export const setupModernMenu = () => invoke<void>("setup_modern_menu");
 
 /** Returns the build variant the Rust side was compiled as.
  *  "standard" → full app with FFmpeg downloader, in-app updater, and
- *  the Win11 modern-menu cert+MSIX integration.
+ *  the Win11 modern-menu MSIX integration.
  *  "studio" → cert-free, no-outbound-network variant. The frontend
  *  hides the buttons that would call into compiled-out code paths
  *  (Download FFmpeg, Check for updates, Reinstall modern menu). */
@@ -69,7 +74,7 @@ export const pickRunPreset = (files: string[], preset_id: string) =>
 
 /** macOS Services picker: run the chosen tool on the pasted files.
  *
- *  "modify" / "trim" open a dialog window; "compare" opens the grid
+ *  "modify" opens a dialog window; "compare" opens the grid
  *  dialog for 3+ files and encodes directly for exactly 2; the rest
  *  encode directly and open the progress window. Must stay in sync
  *  with the `match tool.as_str()` arms in `commands.rs::pick_run_tool`
@@ -79,10 +84,12 @@ export type PickTool =
   | "overlay"
   | "merge"
   | "compare"
-  | "trim"
   | "invert"
   | "make_square"
   | "modify";
+
+/** Open (or focus) the settings window. */
+export const openMainWindow = () => invoke<void>("show_main_window");
 
 export const pickRunTool = (files: string[], tool: PickTool) =>
   invoke<void>("pick_run_tool", { files, tool });
@@ -98,10 +105,10 @@ export const openLogFolder = () => invoke<void>("open_log_folder");
 export const openExternalUrl = (url: string) =>
   invoke<void>("open_external_url", { url });
 
-/** Signal any in-flight ffmpeg encode to abort. The next ~1s poll
- *  tick in `run_with_progress` kills the ffmpeg child + deletes the
- *  partial output file. Safe to call when no encode is running —
- *  next encode entry-point resets the flag on the way in. */
+/** Abort THIS window's encode. The next ~1s poll tick in
+ *  `run_with_progress` kills the ffmpeg child + deletes the partial
+ *  output file; encodes in other windows carry on. Safe to call when no
+ *  encode is running. */
 export const cancelEncode = () => invoke<void>("cancel_encode");
 
 /** macOS-only: probe whether the user has ticked Offspring's entry in
@@ -146,12 +153,6 @@ export const encodeCompare = (files: string[]) =>
 export const encodeCompareGrid = (files: string[], cols: number, layout: "grid" | "mosaic") =>
   invoke<void>("encode_compare_grid", { files, cols, layout });
 
-/** Stash files in app state ahead of the Compare-grid dialog
- *  navigating to /progress/. Mirrors `prepareModifyEncode` /
- *  `prepareTrimEncode`. */
-export const prepareCompareGridEncode = (files: string[]) =>
-  invoke<void>("prepare_compare_grid_encode", { files });
-
 /** Overlay encode: per-file burn-in of corner text + optional border
  *  + optional aspect guides. All config comes from settings.tools.overlay. */
 export const encodeOverlay = (files: string[]) =>
@@ -169,137 +170,59 @@ export const encodeInvert = (files: string[]) =>
 export const encodeMakeSquare = (files: string[]) =>
   invoke<void>("encode_make_square", { files });
 
-/** How frames are resampled after a Modify speed change. "drop" is
- *  plain frame drop/duplication, "blend" cross-fades neighbours, and
- *  "motion" runs motion-compensated interpolation (slow). */
-export type SpeedInterp = "drop" | "blend" | "motion";
+/** Run the Modify tool on every file, with the changes last passed to
+ *  `prepareModify` from this window. */
+export const encodeModify = (files: string[]) => invoke<void>("encode_modify", { files });
 
-/** Modify tool: per-file crop + optional flip / reverse / speed /
- *  overwrite. Same set of transforms applied to every file. `cropW=0`
- *  and `cropH=0` means "no crop, only the other transforms".
- *  `speed=1` means "don't retime", and `interp` is ignored in that
- *  case. */
-export const encodeModify = (
-  files: string[],
-  cropX: number,
-  cropY: number,
-  cropW: number,
-  cropH: number,
-  flipH: boolean,
-  flipV: boolean,
-  reverse: boolean,
-  removeAudio: boolean,
-  rotate: number,
-  trimStartSec: number,
-  trimEndSec: number,
-  speed: number,
-  interp: SpeedInterp,
-  overwrite: boolean,
-) =>
-  invoke<void>("encode_modify", {
-    files,
-    cropX,
-    cropY,
-    cropW,
-    cropH,
-    flipH,
-    flipV,
-    reverse,
-    removeAudio,
-    rotate,
-    trimStartSec,
-    trimEndSec,
-    speed,
-    interp,
-    overwrite,
-  });
+/** Keep the Modify dialog's choices with this window, ahead of it turning
+ *  into the progress toast. */
+export const prepareModify = (spec: ModifySpec) => invoke<void>("prepare_modify", { spec });
 
-/** Stash files in app state ahead of the Modify dialog navigating
- *  to /progress/. Mirrors `prepareTrimEncode` — no second window
- *  opens. */
-export const prepareModifyEncode = (files: string[]) =>
-  invoke<void>("prepare_modify_encode", { files });
+/** Shrink this dialog into the progress toast. Call before going to
+ *  /progress/. */
+export const becomeToast = () => invoke<void>("become_toast");
 
-/** Probe (width, height) of a file. Returns null when ffprobe can't
- *  read it. The Crop dialog uses this to set up coordinate mapping. */
-export const probeDimensions = (path: string) =>
-  invoke<[number, number] | null>("probe_dimensions", { path });
+/** Size, length and streams of a file; null when it can't be read. */
+export const mediaInfo = (path: string) => invoke<MediaInfo | null>("media_info", { path });
 
-/** Extract one preview frame to a JPEG and return its absolute path.
- *  The Crop dialog calls this when WebView2 can't decode a video
- *  natively (ProRes / DNxHD / weird MKVs); the result is displayed
- *  via `<img>` instead of `<video>`. */
+/** One frame of a file as a JPEG, for formats the webview can't show.
+ *  Returns its path. */
 export const extractPreviewFrame = (path: string, timeSeconds: number) =>
   invoke<string>("extract_preview_frame", { path, timeSeconds });
 
-/** Trim encode: strip `startFrames` from the front and `endFrames`
- *  from the back of each input, and optionally cut the inclusive
- *  range `[removeFrom, removeTo]` from the middle. Per-file
- *  independent — the same set of values is applied to each input's
- *  own timeline. Output is `<stem>_trimmed.<ext>` next to each source.
- *  Pass `null` (or omit) for `removeFrom`/`removeTo` to skip the
- *  middle cut; both must be set and in non-inverted order for the
- *  cut to actually run. */
-export const encodeTrim = (
-  files: string[],
-  startFrames: number,
-  endFrames: number,
-  removeFrom?: number | null,
-  removeTo?: number | null,
-) =>
-  invoke<void>("encode_trim", {
-    files,
-    startFrames,
-    endFrames,
-    removeFrom: removeFrom ?? null,
-    removeTo: removeTo ?? null,
-  });
+/** A small copy of a video the webview can't play (ProRes, GIF, MKV…),
+ *  frame for frame. Returns its path; progress arrives on
+ *  `onPreviewProgress`. */
+export const makePreviewClip = (path: string) => invoke<string>("make_preview_clip", { path });
 
-export const getPendingFiles = () => invoke<string[]>("get_pending_files");
-export const getPendingPresetId = () => invoke<string | null>("get_pending_preset_id");
-export const getPendingCustomPreset = () => invoke<Preset | null>("get_pending_custom_preset");
-export const getPendingMerge = () => invoke<boolean>("get_pending_merge");
-export const getPendingGrayscale = () => invoke<boolean>("get_pending_grayscale");
-export const getPendingCompare = () => invoke<boolean>("get_pending_compare");
-export const getPendingOverlay = () => invoke<boolean>("get_pending_overlay");
-export const getPendingTrimDialog = () => invoke<boolean>("get_pending_trim_dialog");
-export const getPendingInvert = () => invoke<boolean>("get_pending_invert");
-export const getPendingMakeSquare = () => invoke<boolean>("get_pending_make_square");
-export const getPendingModifyDialog = () => invoke<boolean>("get_pending_modify_dialog");
+export function onPreviewProgress(fn: (fraction: number) => void): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<number>("preview-progress", (e) => fn(e.payload));
+}
 
-/** Stash files + custom preset in app state ahead of navigating the current
- * webview to the progress route. Unlike the old `start_custom_encode`, this
- * does NOT open a second window — the caller (Custom dialog) is expected to
- * navigate its own webview to /progress/ after this resolves. */
-export const prepareCustomEncode = (files: string[], preset: Preset) =>
-  invoke<void>("prepare_custom_encode", { files, preset });
+/** Save one frame beside the video. Returns the new file's name. */
+export const saveFrame = (path: string, frame: number, format: "png" | "jpeg") =>
+  invoke<string>("save_frame", { path, frame, format });
 
-/** Stash files in app state ahead of the Trim dialog navigating in-place
- *  to /progress/. Persists the chosen frame counts (and optional middle
- *  cut) to disk so the dialog reopens with them next time. The progress
- *  page picks up the files via `getPendingFiles()` and calls
- *  `encodeTrim` directly. */
-export const prepareTrimEncode = (
-  files: string[],
-  startFrames: number,
-  endFrames: number,
-  removeFrom?: number | null,
-  removeTo?: number | null,
-) =>
-  invoke<void>("prepare_trim_encode", {
-    files,
-    startFrames,
-    endFrames,
-    removeFrom: removeFrom ?? null,
-    removeTo: removeTo ?? null,
-  });
+/** The files and action this window was opened for. The backend keeps one
+ *  job per window, and it survives the dialogs navigating themselves to
+ *  /progress/. */
+export const getPendingJob = () => invoke<PendingJob>("get_pending_job");
 
+/** Attach the Custom dialog's settings to this window's job, ahead of
+ *  navigating its own webview to /progress/. Does NOT open a second
+ *  window. */
+export const prepareCustomEncode = (preset: Preset) =>
+  invoke<void>("prepare_custom_encode", { preset });
+
+// Progress is addressed to the window running the job. The plain
+// `listen` would also receive every other window's, so a second encode
+// finishing first used to mark this one as done and close it.
 export function onProgress(fn: (ev: ProgressEvent) => void): Promise<UnlistenFn> {
-  return listen<ProgressEvent>("encode-progress", (e) => fn(e.payload));
+  return getCurrentWebviewWindow().listen<ProgressEvent>("encode-progress", (e) => fn(e.payload));
 }
 
 export function onFinished(fn: (total: number) => void): Promise<UnlistenFn> {
-  return listen<number>("encode-finished", (e) => fn(e.payload));
+  return getCurrentWebviewWindow().listen<number>("encode-finished", (e) => fn(e.payload));
 }
 
 /** Hit the GitHub Releases API and report whether a newer version exists.
@@ -367,5 +290,9 @@ export function onUpdateDownload(
 export function afterFirstPaint(): Promise<void> {
   return new Promise((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    // WebKit doesn't paint a window that is hidden or on a locked screen, so
+    // a page that only shows its window after this could wait for ever. On
+    // Windows the paint does come; give a slow PC the time for it.
+    setTimeout(resolve, navigator.userAgent.includes("Macintosh") ? 300 : 3000);
   });
 }

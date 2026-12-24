@@ -10,7 +10,8 @@
 #      shell-ext/
 #   3. Copy the shell-ext DLL        -> src-tauri/target/release/
 #      alongside offspring.exe (Inno [Files] picks it up from there)
-#   4. build-msix.ps1                -> installer/msix/dist/OffspringShellExt.msix + .cer
+#   4. build-msix.ps1                -> checks installer/msix/signed/*.msix (signed once,
+#                                     not per release)
 #   5. iscc.exe installer/offspring.iss -> installer/dist/Offspring-Setup-<ver>.exe
 #   6. npm run tauri build           -> target-studio/release/offspring.exe
 #      --features studio               (cert-free, no-outbound-network variant)
@@ -26,15 +27,14 @@
 #
 # Local iterations get a "-bNNNN" suffix so the installer filename, the
 # AppVersion in installed metadata, and every Cargo/npm crate version
-# stay traceable per build. The MSIX manifest gets a four-numeric form
-# automatically (-bNNNN -> .NNNN). The "b" prefix is required because
+# stay traceable per build. The "b" prefix is required because
 # strict SemVer 2.0.0 forbids leading zeroes on numeric pre-release
 # identifiers; alphanumeric ones (like "b0001") are fine. Use -Release
 # when you're ready to publish a build to GitHub.
 #
 # Prerequisites (same as CI):
 #   Node 20+, Rust stable, Windows 10 SDK, Inno Setup 6 (iscc.exe on PATH
-#   or at default location). MSIX cert is auto-generated on first run.
+#   or at default location).
 
 [CmdletBinding()]
 param(
@@ -77,20 +77,13 @@ try {
         }
         if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "bump-version.ps1 failed" }
     }
-    # bump-version returns the new semver via stdout; the four-numeric
-    # MSIX form is what build-msix.ps1 wants. Derive it here from the
-    # new semver (same logic as inside the bumper, kept duplicated to
-    # avoid dot-sourcing across two scripts).
     if (-not ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:-b(\d+))?$')) {
         throw "Bumper returned a version we can't parse: '$Version'"
     }
-    $msixCounter = if ($Matches[4]) { [int]$Matches[4] } else { 0 }
-    $msixVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$msixCounter"
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host " Offspring local release build - $Version" -ForegroundColor Cyan
-    Write-Host "                          (msix: $msixVersion)" -ForegroundColor DarkCyan
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host ""
 
@@ -162,12 +155,11 @@ try {
     }
 
     # --- 4. MSIX ---------------------------------------------------------
-    # MSIX manifest schema rejects pre-release tags ("0.3.41-0007"
-    # parses as bad). Pass the four-numeric form computed from the
-    # bumper output instead.
+    # Signed once and kept in the repo; this only makes sure they still match
+    # their manifest and that Windows accepts the signature.
     Write-Host ""
-    Write-Host "[4/7] build-msix.ps1 (msix version $msixVersion)..." -ForegroundColor Yellow
-    pwsh (Join-Path $repoRoot "installer\msix\build-msix.ps1") -Version $msixVersion
+    Write-Host "[4/7] Windows 11 menu packages..." -ForegroundColor Yellow
+    pwsh (Join-Path $repoRoot "installer\msix\build-msix.ps1")
     if ($LASTEXITCODE -ne 0) { throw "build-msix.ps1 failed" }
 
     # --- 5. Inno Setup ---------------------------------------------------

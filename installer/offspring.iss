@@ -5,13 +5,13 @@
 ;
 ; Expected layout before compiling this script (relative to this file):
 ;   app/src-tauri/target/release/offspring.exe
-;   app/installer/msix/dist/OffspringShellExt*.msix + .cer (if modern menu)
+;   app/installer/msix/signed/OffspringShellExt*.msix
 ;
 ; Compile with the Inno Setup compiler (iscc.exe or the Inno Setup IDE).
 
 #define AppName      "Offspring"
-#define AppVersion   "0.5.5"
-#define AppVersionMsix "0.5.5.0"
+#define AppVersion   "0.6.0"
+#define AppVersionMsix "0.6.0.0"
 #define AppPublisher "Second March"
 #define AppExeName   "offspring.exe"
 #define AppId        "{{D8E5C6BC-5F10-4B29-A8A9-7D4D1A3B9C22}"
@@ -49,7 +49,7 @@ VersionInfoDescription=Offspring Installer
 VersionInfoProductName={#AppName}
 ; Per-user install. Lands under %LocalAppData%\Programs\Offspring,
 ; same scope VS Code / Discord / Slack use. No UAC prompt at install,
-; no LocalMachine cert injection, no admin rights required. The
+; no certificate import, no admin rights required. The
 ; trade-off: each Windows user on a shared PC has to install their
 ; own copy.
 DefaultDirName={userpf}\{#AppName}
@@ -67,10 +67,8 @@ SolidCompression=no
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
 ; Run unelevated so the user picks where it lands and so the modern-menu
-; cert + MSIX get installed into the invoking user's per-user store
-; (Cert:\CurrentUser\TrustedPeople + Add-AppxPackage user scope). Older
-; per-machine installs are detected in InitializeSetup and migrated to
-; per-user before proceeding â€” see the migration handler in [Code].
+; packages are registered for the invoking user. For the all-users
+; installs of 0.4.3 and older, see RemoveOldInstall in [Code].
 PrivilegesRequired=lowest
 WizardStyle=modern
 DisableProgramGroupPage=yes
@@ -83,6 +81,10 @@ DisableDirPage=auto
 ; install finishes - irrelevant for us since our [Run] section has
 ; its own /LAUNCHAFTER hook, but it's the standard pairing.
 CloseApplications=yes
+; Only for our own exe. The menu DLL is in use whenever the Windows 11 menu was
+; just open, by a helper process of Explorer that nobody should be asked to
+; close: MoveMenuDllAside deals with that one.
+CloseApplicationsFilter=*.exe
 RestartApplications=no
 
 [Languages]
@@ -117,14 +119,12 @@ Source: "{#BinDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; The file is gitignored - tools/build-release.ps1 ensures it's
 ; present locally before iscc runs.
 Source: "MicrosoftEdgeWebView2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
-; Shell-ext DLL + three signed sparse MSIX packages + public cert.
+; Shell-ext DLL + three signed sparse MSIX packages.
 ; ALWAYS copied to disk regardless of the modernmenu component
 ; checkbox — the in-app "Set up Windows 11 modern menu..." button
 ; in Settings needs them to be present on disk so a user who
 ; unchecked the component at install time can opt in later
-; without re-running the installer. Only the auto-trust + register
-; [Run] step in this script is component-gated; the files
-; themselves are universal. Cumulative on-disk cost is ~150 KB.
+; without re-running the installer. ~150 KB on disk.
 ;
 ; Three MSIX packages share one DLL on disk:
 ;   * OffspringShellExt.msix         - "Offspring" (unified mode)
@@ -135,10 +135,9 @@ Source: "MicrosoftEdgeWebView2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterin
 ; {Unified} or {Presets, Tools} based on the user's split-layout
 ; toggle.
 Source: "{#BinDir}\offspring_shell_ext.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "msix\dist\OffspringShellExt.msix"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "msix\dist\OffspringShellExt.Presets.msix"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "msix\dist\OffspringShellExt.Tools.msix"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "msix\dist\OffspringShellExt.cer"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "msix\signed\OffspringShellExt.msix"; DestDir: "{app}"; Flags: ignoreversion
+Source: "msix\signed\OffspringShellExt.Presets.msix"; DestDir: "{app}"; Flags: ignoreversion
+Source: "msix\signed\OffspringShellExt.Tools.msix"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
@@ -169,22 +168,9 @@ Filename: "{tmp}\MicrosoftEdgeWebView2Setup.exe"; \
 ; the "no automatic outbound" promise in SECURITY.md and removes one
 ; PowerShell-script-drop signature from sandbox scanners.
 
-; Trust the shell-extension signing cert in the invoking user's
-; CurrentUser\TrustedPeople store so the modern-menu toggle's
-; Add-AppxPackage call doesn't fail with 0x800B0109 (untrusted root).
-; Per-user scope means no admin required, no machine-wide change.
-;
-; certutil.exe is a Microsoft-signed system tool that ships with
-; Windows in System32 - using it instead of PowerShell's
-; Import-Certificate avoids dropping a .ps1 to disk, the
-; `-ExecutionPolicy Bypass` string, and the "scripting utility was
-; executed" sandbox flag. Same functional result, much smaller
-; surface for AV heuristics to grab onto.
-Filename: "certutil.exe"; \
-    Parameters: "-user -addstore TrustedPeople ""{app}\OffspringShellExt.cer"""; \
-    StatusMsg: "Trusting shell-extension certificate..."; \
-    Flags: runhidden waituntilterminated
-; Seed default presets + populate SendTo shortcuts
+; Seed default presets + register the right-click menus. Also removes what
+; 0.5.x left behind: its menu packages (another publisher, so another package
+; to Windows) and the certificate it imported.
 Filename: "{app}\{#AppExeName}"; \
     Parameters: "first-run"; \
     Flags: runhidden waituntilterminated
@@ -203,31 +189,11 @@ Filename: "{app}\{#AppExeName}"; \
     Check: ShouldLaunchAfter
 
 [UninstallRun]
-; Remove SendTo shortcuts before files are deleted
+; Remove the menus, SendTo shortcuts and any certificate from 0.5.x before
+; the files are deleted
 Filename: "{app}\{#AppExeName}"; \
     Parameters: "cleanup"; \
     RunOnceId: "OffspringSendToCleanup"; \
-    Flags: runhidden waituntilterminated
-; Remove the shell-extension signing cert from CurrentUser\TrustedPeople.
-; Best-effort: silently continues if the cert isn't present (user opted
-; out of the modern-menu component, or already uninstalled).
-;
-; Match by FriendlyName ('Offspring Shell Ext Dev Cert') *and*
-; CN=Second March, so we only remove certificates we provisioned â€”
-; never an unrelated cert that happens to share the CN. The FriendlyName
-; is set at provisioning time in build-msix.ps1.
-;
-; NOTE ON BRACES: Inno expands `{{` to a literal `{`, but has no
-; corresponding rule for `}` -- a closing brace is already literal, so
-; `}}` is emitted verbatim as TWO braces. The scriptblock below used to
-; close with `}}`, which handed PowerShell an unbalanced extra brace. It
-; failed to parse, and with -ErrorAction SilentlyContinue and no
-; exit-code check that failure was invisible: the self-signed
-; code-signing certificate we add to the user's TrustedPeople store was
-; never actually removed at uninstall.
-Filename: "powershell.exe"; \
-    Parameters: "-NoProfile -NonInteractive -Command ""Get-ChildItem Cert:\CurrentUser\TrustedPeople -ErrorAction SilentlyContinue | Where-Object {{ $_.Subject -eq 'CN=Second March' -and $_.FriendlyName -eq 'Offspring Shell Ext Dev Cert' } | Remove-Item -ErrorAction SilentlyContinue"""; \
-    RunOnceId: "OffspringCertCleanup"; \
     Flags: runhidden waituntilterminated
 
 [InstallDelete]
@@ -238,10 +204,13 @@ Filename: "powershell.exe"; \
 ; forever otherwise. Listed explicitly so we don't accidentally
 ; delete anything we still ship.
 Type: filesandordirs; Name: "{app}\scripts"
+Type: files; Name: "{app}\OffspringShellExt.cer"
+Type: files; Name: "{app}\offspring_shell_ext.old*"
 
 [UninstallDelete]
 ; Leave %APPDATA%\Offspring and %LOCALAPPDATA%\Offspring alone by default.
 ; Users can delete manually if they want to wipe presets / FFmpeg.
+Type: files; Name: "{app}\offspring_shell_ext.old*"
 
 [Code]
 // Win32 APIs imported from user32.dll. We use these to force the wizard
@@ -258,24 +227,16 @@ function BringWindowToTop(hWnd: Longword): Boolean;
   external 'BringWindowToTop@user32.dll stdcall';
 function SwitchToThisWindow(hWnd: Longword; fAltTab: Boolean): Boolean;
   external 'SwitchToThisWindow@user32.dll stdcall';
-// ExitProcess from kernel32. Used by the silent-update migration
-// fallback to force exit code 0 — Inno's own `Result := False`
-// returns a non-zero status that v0.4.3's in-app updater treats as
-// "installer exited early; update not applied" and surfaces a
-// confusing error. We want the silent run to look like a clean exit
-// so the old app shuts down quietly while the freshly-spawned
-// interactive copy of THIS installer handles the actual migration.
-procedure ExitProcess(uExitCode: Cardinal);
-  external 'ExitProcess@kernel32.dll stdcall';
 // SW_SHOW is pre-declared by Inno's Pascal scripting library, but
 // SW_RESTORE isn't â€” declare the missing one ourselves. Re-declaring
 // SW_SHOW would throw "Duplicate identifier".
 const
   SW_RESTORE = 9;
-  // HKLM uninstall key Inno writes when installing per-machine. We
-  // probe both the 64-bit and 32-bit views (older installer builds
-  // may have ended up in WoW6432Node).
-  HKLM_UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1';
+  // The key Setup itself writes, in HKLM for an all-users install (up to 0.4.3)
+  // and in HKCU for this one. AppId starts with "{{" because [Setup] needs the
+  // brace doubled; here that would be two braces and match nothing, which is why
+  // 0.4.4 to 0.5.5 never noticed the all-users install they were replacing.
+  UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#Copy(AppId, 2)}_is1';
 
 // WebView2 Evergreen runtime presence check. Microsoft documents two
 // registry locations to detect the installed runtime, depending on
@@ -325,26 +286,12 @@ begin
   Result := not IsWebView2Installed;
 end;
 
-// Look up the QuietUninstallString of an existing per-machine install,
-// preferring 64-bit view but falling back to 32-bit. Returns '' if no
-// per-machine install is registered.
-function GetPerMachineUninstallString: String;
-var
-  S: String;
+// The command that silently removes an all-users install, or '' if there is none.
+function OldUninstallCommand: String;
 begin
+  if RegQueryStringValue(HKLM64, UNINSTALL_KEY, 'QuietUninstallString', Result) then Exit;
+  if RegQueryStringValue(HKLM32, UNINSTALL_KEY, 'QuietUninstallString', Result) then Exit;
   Result := '';
-  if RegQueryStringValue(HKLM, HKLM_UNINSTALL_KEY, 'QuietUninstallString', S) then
-  begin
-    Result := S;
-    Exit;
-  end;
-  if RegQueryStringValue(HKLM, HKLM_UNINSTALL_KEY, 'UninstallString', S) then
-  begin
-    // Inno-generated UninstallString is shell-quoted already. Append
-    // /VERYSILENT /SUPPRESSMSGBOXES so we can run it non-interactively.
-    Result := S + ' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART';
-    Exit;
-  end;
 end;
 
 // Split a quoted command line into the executable path and its
@@ -379,111 +326,114 @@ begin
     ExePath := Cmd;
 end;
 
-// InitializeSetup runs before the wizard is shown. Returning False
-// aborts the install. We use it to detect existing per-machine
-// installs (from <=0.4.3 admin-scope installers) and offer to migrate
-// them to per-user before continuing.
-//
-// Why: leaving the per-machine install in place would create:
-//   - Two Offspring folders (Program Files + LocalAppData\Programs)
-//   - Two Add/Remove Programs entries
-//   - The user wouldn't know which one their right-click menu points to
-//   - The HKLM-scope MSIX registration would shadow the per-user one
-//
-// Behavior:
-//   - Interactive run: show a MsgBox explaining the situation; if the
-//     user accepts, ShellExec the old uninstaller (UAC prompt for
-//     elevation, since the old uninstaller needs admin) and wait for
-//     it to finish, then continue. If the user declines, abort the
-//     install - we don't want to leave them with duplicates.
-//   - Silent run (in-app updater from v0.4.3): we can't safely elevate
-//     mid-silent-update without surprising the user. But silently
-//     bailing out makes the old app surface a confusing "installer
-//     exited early" error. Compromise: re-spawn THIS installer
-//     interactively (without /VERYSILENT) so the migration prompt
-//     appears, then ExitProcess(0) so v0.4.3's install_update sees a
-//     clean exit and shuts down. The user sees one window - the new
-//     interactive installer - pick up where things left off.
-function InitializeSetup(): Boolean;
+// ShouldLaunchAfter returns True iff the installer was invoked with the
+// custom /LAUNCHAFTER switch. The in-app updater passes this when it wants
+// the freshly-installed binary to relaunch itself on completion. A plain
+// command-line scan is robust enough â€” the switch is ours, not Inno's, so
+// Inno won't strip it from GetCmdTail.
+function ShouldLaunchAfter: Boolean;
 var
-  UninstallCmd, ExePath, Args: String;
-  ResultCode: Integer;
-  UserChoice: Integer;
-  SelfPath: String;
+  I: Integer;
 begin
-  Result := True;
-  UninstallCmd := GetPerMachineUninstallString;
-  if UninstallCmd = '' then Exit; // no migration needed
-
-  if WizardSilent then
+  Result := False;
+  for I := 1 to ParamCount do
   begin
-    // Silent path (in-app updater from v0.4.3). Re-launch self
-    // interactively so the user sees the migration MsgBox and the
-    // UAC prompt for the old uninstaller is contextualised. Pass
-    // /LAUNCHAFTER through so the freshly-installed binary still
-    // gets auto-launched at the end of the wizard (matches what
-    // v0.4.3's install_update originally asked for).
-    SelfPath := ExpandConstant('{srcexe}');
-    Log('Offspring: per-machine install detected during silent run; ' +
-        're-spawning interactively for migration prompt: ' + SelfPath);
-    if not ShellExec('open', SelfPath, '/LAUNCHAFTER', '', SW_SHOW,
-                     ewNoWait, ResultCode) then
+    if CompareText(ParamStr(I), '/LAUNCHAFTER') = 0 then
     begin
-      Log('Offspring: failed to re-spawn interactive installer; aborting.');
-      Result := False;
+      Result := True;
       Exit;
     end;
-    // Force exit code 0 so v0.4.3's install_update sees a clean
-    // exit (its 500ms try_wait then treats Ok(Some(0)) as "did our
-    // part - quit so user can relaunch manually") rather than the
-    // misleading "installer exited early" error. The interactive
-    // copy is now running and will handle the actual migration.
-    ExitProcess(0);
   end;
+end;
 
-  UserChoice := MsgBox(
-    'An older version of Offspring is installed for all users on this PC.' #13#10 #13#10 +
-    'Offspring now installs per-user, which is more secure (no admin rights, no machine-wide certificate trust).' #13#10 #13#10 +
-    'Click Yes to uninstall the old version first, then continue with the per-user install.' #13#10 +
-    'Click No to cancel this installer (the old version will be left alone).' #13#10 #13#10 +
-    'Your presets and FFmpeg cache will be preserved either way â€” they live in %AppData% and %LocalAppData%.',
-    mbConfirmation, MB_YESNO);
-  if UserChoice <> IDYES then
+// Up to 0.4.3 Offspring was installed for all users, in Program Files. Left in
+// place it stays in the Start menu and in Settings > Apps next to this one, and
+// starting it points the right-click menu back at the old version.
+//
+// Removing it needs admin rights, so Windows asks. NOTHING HERE MAY STOP THE
+// INSTALL: whoever declines, or has no admin password, gets the new version next
+// to the old one.
+function RemoveOldInstall: Boolean;
+var
+  ExePath, Args: String;
+  ResultCode, I: Integer;
+begin
+  SplitCommandLine(OldUninstallCommand, ExePath, Args);
+  Result := (ExePath <> '') and
+    ShellExec('runas', ExePath, Args + ' /SUPPRESSMSGBOXES /NORESTART', '', SW_SHOW,
+              ewWaitUntilTerminated, ResultCode) and
+    (ResultCode = 0);
+  if Result then
+    // It deletes itself just after it reports back.
+    for I := 1 to 20 do
+    begin
+      if not FileExists(ExePath) then Break;
+      Sleep(250);
+    end
+  else
+    Log('Offspring: the all-users install is still there');
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  // A silent run is handled in RemoveOldInstallQuietly.
+  if WizardSilent or (OldUninstallCommand = '') then Exit;
+  if MsgBox(
+    'An older version of Offspring is installed for all users of this PC. This version replaces it, and installs just for you.' #13#10 #13#10 +
+    'Remove the old version? Windows will ask for permission. Your presets and settings are kept.' #13#10 #13#10 +
+    'If you choose No, you will have both.',
+    mbConfirmation, MB_YESNO) = IDYES then
   begin
-    Result := False;
-    Exit;
+    if not RemoveOldInstall then
+      MsgBox('The old version could not be removed. You can remove it later in Settings > Apps.' #13#10 #13#10 +
+        'The new version will be installed now.', mbInformation, MB_OK);
   end;
+end;
 
-  SplitCommandLine(UninstallCmd, ExePath, Args);
-  if ExePath = '' then
+// Updating from inside 0.4.x: Windows always asked for permission there, so one
+// question is what people expect. Not when this version's own kind of install is
+// already here: those people update without questions, and would be asked again
+// every time if they decline.
+procedure RemoveOldInstallQuietly;
+begin
+  if WizardSilent and ShouldLaunchAfter and
+     not RegKeyExists(HKCU, UNINSTALL_KEY) and (OldUninstallCommand <> '') then
+    RemoveOldInstall;
+end;
+
+// Explorer runs our menu DLL in a helper process that lives on for a while
+// after the Windows 11 menu was open. Windows won't overwrite a DLL that is
+// loaded, so an update right after using the menu gave up with exit code 5
+// and left the old version. A loaded DLL can be renamed, though: move it out
+// of the way and the new one lands under the real name. [InstallDelete] runs
+// next and removes the old one, now or, if it is still loaded, next time.
+procedure MoveMenuDllAside;
+var
+  Dll, Aside: String;
+  I: Integer;
+begin
+  Dll := ExpandConstant('{app}\offspring_shell_ext.dll');
+  if not FileExists(Dll) then Exit;
+  for I := 1 to 50 do
   begin
-    MsgBox('Could not locate the existing uninstaller. Please uninstall the old Offspring manually via Settings > Apps, then re-run this installer.',
-      mbError, MB_OK);
-    Result := False;
-    Exit;
+    Aside := ExpandConstant('{app}\offspring_shell_ext.old') + IntToStr(I);
+    if not FileExists(Aside) then
+    begin
+      if not RenameFile(Dll, Aside) then
+        Log('Offspring: could not move the menu DLL aside');
+      Exit;
+    end;
   end;
+end;
 
-  // ShellExec with verb 'runas' triggers a UAC prompt â€” the old
-  // installer ran under admin so its uninstaller needs admin too.
-  // SW_SHOW so the user sees what's happening (uninstaller has its
-  // own brief progress window).
-  if not ShellExec('runas', ExePath, Args, '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
   begin
-    MsgBox('Could not launch the old uninstaller (the elevation prompt may have been declined). Aborting.',
-      mbError, MB_OK);
-    Result := False;
-    Exit;
+    MoveMenuDllAside;
+    RemoveOldInstallQuietly;
   end;
-
-  if ResultCode <> 0 then
-  begin
-    MsgBox('The old uninstaller exited with code ' + IntToStr(ResultCode) + '. Please uninstall the old Offspring manually via Settings > Apps, then re-run this installer.',
-      mbError, MB_OK);
-    Result := False;
-    Exit;
-  end;
-
-  // Migration succeeded. Continue with per-user install.
 end;
 
 // Inno fires InitializeWizard right after WizardForm is constructed but
@@ -507,24 +457,4 @@ begin
   BringWindowToTop(H);
   SetForegroundWindow(H);
   SwitchToThisWindow(H, True);
-end;
-
-// ShouldLaunchAfter returns True iff the installer was invoked with the
-// custom /LAUNCHAFTER switch. The in-app updater passes this when it wants
-// the freshly-installed binary to relaunch itself on completion. A plain
-// command-line scan is robust enough â€” the switch is ours, not Inno's, so
-// Inno won't strip it from GetCmdTail.
-function ShouldLaunchAfter: Boolean;
-var
-  I: Integer;
-begin
-  Result := False;
-  for I := 1 to ParamCount do
-  begin
-    if CompareText(ParamStr(I), '/LAUNCHAFTER') = 0 then
-    begin
-      Result := True;
-      Exit;
-    end;
-  end;
 end;

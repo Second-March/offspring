@@ -44,25 +44,99 @@ pub struct SequenceInfo {
     pub digits: u32,
     /// Lowercase extension without leading dot (`png`, `exr`).
     pub ext: String,
-    /// Lowest frame number found on disk — ffmpeg's `-start_number`.
+    /// First frame of the run — ffmpeg's `-start_number`.
     pub start_number: u32,
-    /// Total number of siblings matching the pattern (including the
-    /// file that triggered detection). Useful for UI / logging.
+    /// Length of the run in frames, counting the ones in `missing`.
     pub frame_count: u32,
+    /// Frame numbers inside the run that aren't on disk. ffmpeg's
+    /// `image2` demuxer stops dead at the first of these and reports
+    /// success, so a render with one dropped frame used to come out
+    /// silently cut short. The encoder reads such runs through
+    /// [`Self::concat_list`] instead.
+    pub missing: Vec<u32>,
 }
+
+/// How many consecutive frames may be missing before the frames on
+/// either side count as separate sequences. Wide enough to cover a few
+/// dropped frames or a render stepped by 10; narrow enough that frames
+/// 1–100 and 1001–1100 sharing a folder and a name stay apart.
+const MAX_GAP: u32 = 10;
 
 impl SequenceInfo {
     /// Path pattern ffmpeg expects after `-i`, e.g.
     /// `C:\work\render\render_%04d.png`. We stringify via `Path::join`
     /// so the separator matches the platform.
+    ///
+    /// The demuxer expands the WHOLE path as a pattern, not just the
+    /// filename, so a literal `%` anywhere in it (a folder called
+    /// `50% scale`) has to be doubled or ffmpeg can't find any frames.
     pub fn ffmpeg_input_pattern(&self) -> PathBuf {
+        let escape = |s: &str| s.replace('%', "%%");
         let fname = format!(
             "{prefix}%0{digits}d.{ext}",
-            prefix = self.stem_prefix,
+            prefix = escape(&self.stem_prefix),
             digits = self.digits,
             ext = self.ext,
         );
-        self.dir.join(fname)
+        PathBuf::from(escape(&self.dir.to_string_lossy())).join(fname)
+    }
+
+    /// The pattern as shown to the user, without ffmpeg's escaping.
+    pub fn display_pattern(&self) -> String {
+        self.dir
+            .join(format!("{}%0{}d.{}", self.stem_prefix, self.digits, self.ext))
+            .display()
+            .to_string()
+    }
+
+    fn frame_path(&self, n: u32) -> PathBuf {
+        self.dir.join(format!(
+            "{prefix}{n:0width$}.{ext}",
+            prefix = self.stem_prefix,
+            width = self.digits as usize,
+            ext = self.ext,
+        ))
+    }
+
+    /// Listing for ffmpeg's concat demuxer with one entry per frame of
+    /// the run, repeating the previous frame wherever one is missing so
+    /// the clip keeps its length and timing.
+    pub fn concat_list(&self) -> String {
+        let mut out = String::from("ffconcat version 1.0\n");
+        let mut on_disk = self.start_number;
+        for n in self.start_number..self.start_number + self.frame_count {
+            if self.missing.binary_search(&n).is_err() {
+                on_disk = n;
+            }
+            out.push_str(&concat_entry(&self.frame_path(on_disk)));
+        }
+        out
+    }
+
+    /// Missing frames as compact ranges: `0011, 0015–0017`.
+    pub fn missing_summary(&self) -> String {
+        const MAX_SHOWN: usize = 6;
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for &n in &self.missing {
+            match ranges.last_mut() {
+                Some((_, end)) if *end + 1 == n => *end = n,
+                _ => ranges.push((n, n)),
+            }
+        }
+        let width = self.digits as usize;
+        let mut out = ranges
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|&(a, b)| match a == b {
+                true => format!("{a:0width$}"),
+                false => format!("{a:0width$}–{b:0width$}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if ranges.len() > MAX_SHOWN {
+            out.push_str(", …");
+        }
+        out
     }
 
     /// Concrete path of the first frame, i.e. the pattern with
@@ -71,14 +145,7 @@ impl SequenceInfo {
     /// sequence's actual pixels (the ProRes branch asking whether the
     /// source has alpha) probes this file instead.
     pub fn first_frame_path(&self) -> PathBuf {
-        let fname = format!(
-            "{prefix}{num:0width$}.{ext}",
-            prefix = self.stem_prefix,
-            num = self.start_number,
-            width = self.digits as usize,
-            ext = self.ext,
-        );
-        self.dir.join(fname)
+        self.frame_path(self.start_number)
     }
 
     /// Stem to use when naming the output file — `render_0001.png`
@@ -96,15 +163,37 @@ impl SequenceInfo {
     }
 }
 
-/// Run detection on a single input path. Returns `None` for videos,
-/// unknown extensions, filenames that don't end in enough digits, or
-/// sequences with no siblings.
+/// One `file '…'` line for ffmpeg's concat demuxer.
+///
+/// Everything inside single quotes is literal to that parser, backslashes
+/// included, so the only character needing care is the quote itself:
+/// close the quoted section, add an escaped quote, reopen it. Control
+/// characters are dropped because a newline would start a new directive.
+pub fn concat_entry(path: &Path) -> String {
+    let quoted: String = path
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace('\'', r"'\''");
+    format!("file '{quoted}'\n")
+}
+
+/// The run of frames around `n` in a sorted list, split wherever more
+/// than [`MAX_GAP`] frames in a row are missing.
+fn run_containing(frames: &[u32], n: u32) -> &[u32] {
+    let Ok(at) = frames.binary_search(&n) else { return &[] };
+    let splits_before = |i: &usize| frames[*i] - frames[*i - 1] > MAX_GAP + 1;
+    let start = (1..=at).rev().find(splits_before).unwrap_or(0);
+    let end = (at + 1..frames.len()).find(splits_before).unwrap_or(frames.len());
+    &frames[start..end]
+}
+
 /// Cached `read_dir` listings, keyed by directory: `(file_stem, extension)`
 /// for every regular file found.
 ///
 /// Sequence detection has to look at a file's siblings, and both
-/// `dedupe_sequence_frames` and the encode-command's own mapping call
-/// `detect` once per selected path. Each call used to run its own
+/// [`collapse`] calls `detect_cached` once per selected path. Each call used to run its own
 /// `read_dir` plus an `is_file()` stat per entry, so selecting 500
 /// frames out of a 5,000-file render directory did 2.5 million
 /// filesystem operations — on the thread handling the Tauri command,
@@ -166,14 +255,19 @@ pub fn detect_cached(
             frames.push(n);
         }
     }
+    frames.sort_unstable();
+    frames.dedup();
+    let run = run_containing(&frames, digit_run.parse().ok()?);
     // Sequence requires ≥2 total frames (the triggering file plus at
     // least one sibling). A single-frame "sequence" is just a file.
-    if frames.len() < 2 {
+    if run.len() < 2 {
         return None;
     }
-    frames.sort_unstable();
-    let start_number = frames[0];
-    let frame_count = frames.len() as u32;
+    let (start_number, last) = (run[0], run[run.len() - 1]);
+    let frame_count = last - start_number + 1;
+    let missing = (start_number..=last)
+        .filter(|n| run.binary_search(n).is_err())
+        .collect();
 
     Some(SequenceInfo {
         dir,
@@ -182,6 +276,7 @@ pub fn detect_cached(
         ext,
         start_number,
         frame_count,
+        missing,
     })
 }
 
@@ -200,26 +295,22 @@ fn split_trailing_digits(stem: &str) -> Option<(&str, &str)> {
     Some((&stem[..i], &stem[i..]))
 }
 
-pub fn dedupe_sequence_frames(files: &[PathBuf], min_digits: u32) -> Vec<PathBuf> {
-    let mut seen_keys: Vec<(PathBuf, String, u32, String)> = Vec::new();
-    let mut out: Vec<PathBuf> = Vec::with_capacity(files.len());
+/// Fold frames of the same sequence into one entry, so right-clicking a
+/// selection of frames encodes the run once. Files that aren't part of a
+/// sequence pass through with `None`.
+pub fn collapse(files: Vec<PathBuf>, min_digits: u32) -> Vec<(PathBuf, Option<SequenceInfo>)> {
+    let mut seen = std::collections::HashSet::new();
     // One directory listing shared across the whole selection. Without
     // it this loop re-scanned the containing directory once per selected
     // file, which is quadratic in a render folder.
     let mut cache = DirCache::new();
-    for f in files {
-        match detect_cached(f, min_digits, &mut cache) {
-            Some(info) => {
-                let key = (info.dir.clone(), info.stem_prefix.clone(), info.digits, info.ext.clone());
-                if !seen_keys.contains(&key) {
-                    seen_keys.push(key);
-                    out.push(f.clone());
-                }
-            }
-            None => out.push(f.clone()),
-        }
-    }
-    out
+    files
+        .into_iter()
+        .filter_map(|f| match detect_cached(&f, min_digits, &mut cache) {
+            Some(info) => seen.insert(info.first_frame_path()).then_some((f, Some(info))),
+            None => Some((f, None)),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -244,6 +335,7 @@ mod tests {
             ext: "png".into(),
             start_number: 1,
             frame_count: 10,
+            missing: vec![],
         };
         assert_eq!(info.output_stem(), "render");
     }
@@ -260,6 +352,7 @@ mod tests {
             ext: "png".into(),
             start_number: 173,
             frame_count: 58,
+            missing: vec![],
         };
         assert_eq!(
             info.first_frame_path(),
@@ -268,6 +361,80 @@ mod tests {
         assert_eq!(
             info.ffmpeg_input_pattern(),
             PathBuf::from("/tmp").join("shot_010.%04d.png")
+        );
+    }
+
+    /// Empty files are enough: detection only looks at names.
+    fn frames_on_disk(name: &str, numbers: &[u32]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("offspring-seq-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in numbers {
+            std::fs::write(dir.join(format!("r_{n:04}.png")), b"").unwrap();
+        }
+        dir
+    }
+
+    fn detect(path: PathBuf) -> Option<SequenceInfo> {
+        detect_cached(&path, 4, &mut DirCache::new())
+    }
+
+    #[test]
+    fn missing_frames_are_reported_and_held() {
+        let dir = frames_on_disk("gap", &[1, 2, 5]);
+        let info = detect(dir.join("r_0002.png")).expect("a sequence");
+        assert_eq!((info.start_number, info.frame_count), (1, 5));
+        assert_eq!(info.missing, [3, 4]);
+        assert_eq!(info.missing_summary(), "0003–0004");
+        let expected: String = [1, 2, 2, 2, 5]
+            .iter()
+            .map(|n| concat_entry(&dir.join(format!("r_{n:04}.png"))))
+            .collect();
+        assert_eq!(info.concat_list(), format!("ffconcat version 1.0\n{expected}"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two frame ranges under one name: clicking a frame in the second
+    /// used to encode the first.
+    #[test]
+    fn a_far_away_range_is_a_separate_sequence() {
+        let dir = frames_on_disk("ranges", &[1, 2, 3, 1001, 1002]);
+        let info = detect(dir.join("r_1002.png")).expect("a sequence");
+        assert_eq!((info.start_number, info.frame_count), (1001, 2));
+        assert!(info.missing.is_empty());
+
+        let picked = ["r_0001.png", "r_0003.png", "r_1001.png"].map(|n| dir.join(n));
+        let starts: Vec<_> = collapse(picked.to_vec(), 4)
+            .into_iter()
+            .map(|(_, info)| info.unwrap().start_number)
+            .collect();
+        assert_eq!(starts, [1, 1001]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn percent_signs_are_escaped_for_the_demuxer_only() {
+        let info = SequenceInfo {
+            dir: PathBuf::from("/50% off"),
+            stem_prefix: "a%b_".into(),
+            digits: 4,
+            ext: "png".into(),
+            start_number: 1,
+            frame_count: 2,
+            missing: vec![],
+        };
+        assert_eq!(
+            info.ffmpeg_input_pattern(),
+            PathBuf::from("/50%% off").join("a%%b_%04d.png")
+        );
+        assert_eq!(info.first_frame_path(), PathBuf::from("/50% off").join("a%b_0001.png"));
+    }
+
+    #[test]
+    fn concat_entries_only_escape_apostrophes() {
+        assert_eq!(
+            concat_entry(Path::new(r"\\nas\Bob's\a.gif")),
+            r"file '\\nas\Bob'\''s\a.gif'".to_string() + "\n"
         );
     }
 
@@ -280,6 +447,7 @@ mod tests {
             ext: "png".into(),
             start_number: 1,
             frame_count: 10,
+            missing: vec![],
         };
         assert_eq!(info.output_stem(), "sequence");
     }
