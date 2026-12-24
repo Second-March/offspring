@@ -67,9 +67,8 @@ SolidCompression=no
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
 ; Run unelevated so the user picks where it lands and so the modern-menu
-; packages are registered for the invoking user. Older
-; per-machine installs are detected in InitializeSetup and migrated to
-; per-user before proceeding â€” see the migration handler in [Code].
+; packages are registered for the invoking user. For the all-users
+; installs of 0.4.3 and older, see RemoveOldInstall in [Code].
 PrivilegesRequired=lowest
 WizardStyle=modern
 DisableProgramGroupPage=yes
@@ -228,24 +227,16 @@ function BringWindowToTop(hWnd: Longword): Boolean;
   external 'BringWindowToTop@user32.dll stdcall';
 function SwitchToThisWindow(hWnd: Longword; fAltTab: Boolean): Boolean;
   external 'SwitchToThisWindow@user32.dll stdcall';
-// ExitProcess from kernel32. Used by the silent-update migration
-// fallback to force exit code 0 — Inno's own `Result := False`
-// returns a non-zero status that v0.4.3's in-app updater treats as
-// "installer exited early; update not applied" and surfaces a
-// confusing error. We want the silent run to look like a clean exit
-// so the old app shuts down quietly while the freshly-spawned
-// interactive copy of THIS installer handles the actual migration.
-procedure ExitProcess(uExitCode: Cardinal);
-  external 'ExitProcess@kernel32.dll stdcall';
 // SW_SHOW is pre-declared by Inno's Pascal scripting library, but
 // SW_RESTORE isn't â€” declare the missing one ourselves. Re-declaring
 // SW_SHOW would throw "Duplicate identifier".
 const
   SW_RESTORE = 9;
-  // HKLM uninstall key Inno writes when installing per-machine. We
-  // probe both the 64-bit and 32-bit views (older installer builds
-  // may have ended up in WoW6432Node).
-  HKLM_UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1';
+  // The key Setup itself writes, in HKLM for an all-users install (up to 0.4.3)
+  // and in HKCU for this one. AppId starts with "{{" because [Setup] needs the
+  // brace doubled; here that would be two braces and match nothing, which is why
+  // 0.4.4 to 0.5.5 never noticed the all-users install they were replacing.
+  UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#Copy(AppId, 2)}_is1';
 
 // WebView2 Evergreen runtime presence check. Microsoft documents two
 // registry locations to detect the installed runtime, depending on
@@ -295,26 +286,12 @@ begin
   Result := not IsWebView2Installed;
 end;
 
-// Look up the QuietUninstallString of an existing per-machine install,
-// preferring 64-bit view but falling back to 32-bit. Returns '' if no
-// per-machine install is registered.
-function GetPerMachineUninstallString: String;
-var
-  S: String;
+// The command that silently removes an all-users install, or '' if there is none.
+function OldUninstallCommand: String;
 begin
+  if RegQueryStringValue(HKLM64, UNINSTALL_KEY, 'QuietUninstallString', Result) then Exit;
+  if RegQueryStringValue(HKLM32, UNINSTALL_KEY, 'QuietUninstallString', Result) then Exit;
   Result := '';
-  if RegQueryStringValue(HKLM, HKLM_UNINSTALL_KEY, 'QuietUninstallString', S) then
-  begin
-    Result := S;
-    Exit;
-  end;
-  if RegQueryStringValue(HKLM, HKLM_UNINSTALL_KEY, 'UninstallString', S) then
-  begin
-    // Inno-generated UninstallString is shell-quoted already. Append
-    // /VERYSILENT /SUPPRESSMSGBOXES so we can run it non-interactively.
-    Result := S + ' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART';
-    Exit;
-  end;
 end;
 
 // Split a quoted command line into the executable path and its
@@ -349,111 +326,80 @@ begin
     ExePath := Cmd;
 end;
 
-// InitializeSetup runs before the wizard is shown. Returning False
-// aborts the install. We use it to detect existing per-machine
-// installs (from <=0.4.3 admin-scope installers) and offer to migrate
-// them to per-user before continuing.
-//
-// Why: leaving the per-machine install in place would create:
-//   - Two Offspring folders (Program Files + LocalAppData\Programs)
-//   - Two Add/Remove Programs entries
-//   - The user wouldn't know which one their right-click menu points to
-//   - The HKLM-scope MSIX registration would shadow the per-user one
-//
-// Behavior:
-//   - Interactive run: show a MsgBox explaining the situation; if the
-//     user accepts, ShellExec the old uninstaller (UAC prompt for
-//     elevation, since the old uninstaller needs admin) and wait for
-//     it to finish, then continue. If the user declines, abort the
-//     install - we don't want to leave them with duplicates.
-//   - Silent run (in-app updater from v0.4.3): we can't safely elevate
-//     mid-silent-update without surprising the user. But silently
-//     bailing out makes the old app surface a confusing "installer
-//     exited early" error. Compromise: re-spawn THIS installer
-//     interactively (without /VERYSILENT) so the migration prompt
-//     appears, then ExitProcess(0) so v0.4.3's install_update sees a
-//     clean exit and shuts down. The user sees one window - the new
-//     interactive installer - pick up where things left off.
-function InitializeSetup(): Boolean;
+// ShouldLaunchAfter returns True iff the installer was invoked with the
+// custom /LAUNCHAFTER switch. The in-app updater passes this when it wants
+// the freshly-installed binary to relaunch itself on completion. A plain
+// command-line scan is robust enough â€” the switch is ours, not Inno's, so
+// Inno won't strip it from GetCmdTail.
+function ShouldLaunchAfter: Boolean;
 var
-  UninstallCmd, ExePath, Args: String;
-  ResultCode: Integer;
-  UserChoice: Integer;
-  SelfPath: String;
+  I: Integer;
 begin
-  Result := True;
-  UninstallCmd := GetPerMachineUninstallString;
-  if UninstallCmd = '' then Exit; // no migration needed
-
-  if WizardSilent then
+  Result := False;
+  for I := 1 to ParamCount do
   begin
-    // Silent path (in-app updater from v0.4.3). Re-launch self
-    // interactively so the user sees the migration MsgBox and the
-    // UAC prompt for the old uninstaller is contextualised. Pass
-    // /LAUNCHAFTER through so the freshly-installed binary still
-    // gets auto-launched at the end of the wizard (matches what
-    // v0.4.3's install_update originally asked for).
-    SelfPath := ExpandConstant('{srcexe}');
-    Log('Offspring: per-machine install detected during silent run; ' +
-        're-spawning interactively for migration prompt: ' + SelfPath);
-    if not ShellExec('open', SelfPath, '/LAUNCHAFTER', '', SW_SHOW,
-                     ewNoWait, ResultCode) then
+    if CompareText(ParamStr(I), '/LAUNCHAFTER') = 0 then
     begin
-      Log('Offspring: failed to re-spawn interactive installer; aborting.');
-      Result := False;
+      Result := True;
       Exit;
     end;
-    // Force exit code 0 so v0.4.3's install_update sees a clean
-    // exit (its 500ms try_wait then treats Ok(Some(0)) as "did our
-    // part - quit so user can relaunch manually") rather than the
-    // misleading "installer exited early" error. The interactive
-    // copy is now running and will handle the actual migration.
-    ExitProcess(0);
   end;
+end;
 
-  UserChoice := MsgBox(
-    'An older version of Offspring is installed for all users on this PC.' #13#10 #13#10 +
-    'Offspring now installs per-user, which is more secure (no admin rights, no machine-wide certificate trust).' #13#10 #13#10 +
-    'Click Yes to uninstall the old version first, then continue with the per-user install.' #13#10 +
-    'Click No to cancel this installer (the old version will be left alone).' #13#10 #13#10 +
-    'Your presets and FFmpeg cache will be preserved either way â€” they live in %AppData% and %LocalAppData%.',
-    mbConfirmation, MB_YESNO);
-  if UserChoice <> IDYES then
+// Up to 0.4.3 Offspring was installed for all users, in Program Files. Left in
+// place it stays in the Start menu and in Settings > Apps next to this one, and
+// starting it points the right-click menu back at the old version.
+//
+// Removing it needs admin rights, so Windows asks. NOTHING HERE MAY STOP THE
+// INSTALL: whoever declines, or has no admin password, gets the new version next
+// to the old one.
+function RemoveOldInstall: Boolean;
+var
+  ExePath, Args: String;
+  ResultCode, I: Integer;
+begin
+  SplitCommandLine(OldUninstallCommand, ExePath, Args);
+  Result := (ExePath <> '') and
+    ShellExec('runas', ExePath, Args + ' /SUPPRESSMSGBOXES /NORESTART', '', SW_SHOW,
+              ewWaitUntilTerminated, ResultCode) and
+    (ResultCode = 0);
+  if Result then
+    // It deletes itself just after it reports back.
+    for I := 1 to 20 do
+    begin
+      if not FileExists(ExePath) then Break;
+      Sleep(250);
+    end
+  else
+    Log('Offspring: the all-users install is still there');
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  // A silent run is handled in RemoveOldInstallQuietly.
+  if WizardSilent or (OldUninstallCommand = '') then Exit;
+  if MsgBox(
+    'An older version of Offspring is installed for all users of this PC. This version replaces it, and installs just for you.' #13#10 #13#10 +
+    'Remove the old version? Windows will ask for permission. Your presets and settings are kept.' #13#10 #13#10 +
+    'If you choose No, you will have both.',
+    mbConfirmation, MB_YESNO) = IDYES then
   begin
-    Result := False;
-    Exit;
+    if not RemoveOldInstall then
+      MsgBox('The old version could not be removed. You can remove it later in Settings > Apps.' #13#10 #13#10 +
+        'The new version will be installed now.', mbInformation, MB_OK);
   end;
+end;
 
-  SplitCommandLine(UninstallCmd, ExePath, Args);
-  if ExePath = '' then
-  begin
-    MsgBox('Could not locate the existing uninstaller. Please uninstall the old Offspring manually via Settings > Apps, then re-run this installer.',
-      mbError, MB_OK);
-    Result := False;
-    Exit;
-  end;
-
-  // ShellExec with verb 'runas' triggers a UAC prompt â€” the old
-  // installer ran under admin so its uninstaller needs admin too.
-  // SW_SHOW so the user sees what's happening (uninstaller has its
-  // own brief progress window).
-  if not ShellExec('runas', ExePath, Args, '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then
-  begin
-    MsgBox('Could not launch the old uninstaller (the elevation prompt may have been declined). Aborting.',
-      mbError, MB_OK);
-    Result := False;
-    Exit;
-  end;
-
-  if ResultCode <> 0 then
-  begin
-    MsgBox('The old uninstaller exited with code ' + IntToStr(ResultCode) + '. Please uninstall the old Offspring manually via Settings > Apps, then re-run this installer.',
-      mbError, MB_OK);
-    Result := False;
-    Exit;
-  end;
-
-  // Migration succeeded. Continue with per-user install.
+// Updating from inside 0.4.x: Windows always asked for permission there, so one
+// question is what people expect. Not when this version's own kind of install is
+// already here: those people update without questions, and would be asked again
+// every time if they decline.
+procedure RemoveOldInstallQuietly;
+begin
+  if WizardSilent and ShouldLaunchAfter and
+     not RegKeyExists(HKCU, UNINSTALL_KEY) and (OldUninstallCommand <> '') then
+    RemoveOldInstall;
 end;
 
 // Explorer runs our menu DLL in a helper process that lives on for a while
@@ -484,7 +430,10 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
+  begin
     MoveMenuDllAside;
+    RemoveOldInstallQuietly;
+  end;
 end;
 
 // Inno fires InitializeWizard right after WizardForm is constructed but
@@ -508,24 +457,4 @@ begin
   BringWindowToTop(H);
   SetForegroundWindow(H);
   SwitchToThisWindow(H, True);
-end;
-
-// ShouldLaunchAfter returns True iff the installer was invoked with the
-// custom /LAUNCHAFTER switch. The in-app updater passes this when it wants
-// the freshly-installed binary to relaunch itself on completion. A plain
-// command-line scan is robust enough â€” the switch is ours, not Inno's, so
-// Inno won't strip it from GetCmdTail.
-function ShouldLaunchAfter: Boolean;
-var
-  I: Integer;
-begin
-  Result := False;
-  for I := 1 to ParamCount do
-  begin
-    if CompareText(ParamStr(I), '/LAUNCHAFTER') = 0 then
-    begin
-      Result := True;
-      Exit;
-    end;
-  end;
 end;

@@ -132,8 +132,8 @@ Releases before 0.4.4 installed per-machine and put it in
 Offspring leaves it. To do it yourself, delete the "Second March" entries under
 Trusted People in `certlm.msc`.
 
-The installer detects such a per-machine install and offers to uninstall it (one
-UAC prompt) before proceeding with the per-user install.
+From 0.6.0 on, the installer offers to remove such a per-machine install (one UAC
+prompt). Earlier ones meant to, but never found it.
 
 ## What we already do
 
