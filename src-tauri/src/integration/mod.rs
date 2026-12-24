@@ -43,6 +43,8 @@ pub mod sendto;
 pub mod services_mac;
 #[cfg(target_os = "macos")]
 pub mod dock_mac;
+#[cfg(target_os = "macos")]
+pub mod window_mac;
 
 use anyhow::Result;
 

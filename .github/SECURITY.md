@@ -71,11 +71,10 @@ Standard:
 |---|---|---|
 | When the user clicks **Settings → Check for updates** | `https://api.github.com/repos/second-march/offspring/releases/latest` | Update check. Failures surface as "couldn't reach the update server" only on the manual path. The request carries the running version in the `User-Agent` header for release-page traffic stats; no other identifying data. |
 | When the user clicks **Download** in the update banner that follows a successful check | GitHub-owned download host (one of `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) | Downloads the installer .exe and its `.minisig` sidecar. Refuses to fetch from any other host. |
-| At **first launch** on Standard, if no FFmpeg is resolvable (no path set in Settings, no managed copy installed, no `ffmpeg` on `PATH`) | Windows: the release's `checksums.sha256` manifest at `https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/`, followed by the `win64-gpl` asset that manifest names (the filename carries the upstream version, so it is read from the manifest rather than hardcoded — see `select_win_asset` in `bootstrap.rs`). macOS: `https://evermeet.cx/ffmpeg/info/{ffmpeg,ffprobe}/release` followed by the versioned `.zip` URL each info document points to. | One-time FFmpeg + FFprobe fetch. Runs once when nothing else is available. After the binaries are installed under the per-user data folder, no further evermeet.cx / GitHub FFmpeg traffic on subsequent launches. Users who already have FFmpeg on `PATH` (e.g. Homebrew on macOS, Chocolatey on Windows) never hit this path — Offspring uses the existing binary and does not auto-download. Users who want to bypass the auto-fetch entirely can install Studio instead, or set a custom FFmpeg path in Settings before first launch. |
+| When the user clicks **Download FFmpeg** (offered in Settings, and in the progress window when a conversion finds no FFmpeg) | Windows: the release's `checksums.sha256` manifest at `https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/`, followed by the `win64-gpl` asset that manifest names (the filename carries the upstream version, so it is read from the manifest rather than hardcoded — see `select_win_asset` in `bootstrap.rs`). macOS: `https://evermeet.cx/ffmpeg/info/{ffmpeg,ffprobe}/release` followed by the versioned `.zip` URL each info document points to. | FFmpeg + FFprobe, installed under the per-user data folder. Nothing is fetched if FFmpeg is already on `PATH` or a path is set in Settings, unless the user asks for a fresh copy. |
 
-That's the complete list. **No traffic at launch beyond the
-conditional first-run FFmpeg fetch, no background pings, no scheduled
-checks**, no crash reports, no usage stats, no third-party SDKs, no
+That's the complete list. **No traffic at launch, no background
+pings, no scheduled checks**, no crash reports, no usage stats, no third-party SDKs, no
 remote config, no A/B tests. The in-app debug log lives only on the
 user's machine (Windows: `%LOCALAPPDATA%\Offspring\debug.log`; macOS:
 `~/Library/Application Support/Offspring/debug.log`) and is never
@@ -102,7 +101,7 @@ Studio's "No" rows are not feature toggles. The Rust code is gated behind a Carg
 
 **Use Studio when:** you're in an enterprise environment that disallows arbitrary MSIX package registrations or third-party certificate trusts; you want auditable proof (read the source under `#[cfg(feature = "studio")]`) that the binary cannot reach the network for its own purposes; you'd rather check for updates manually on GitHub than have the app do it.
 
-**Use Standard when:** you want the Win11 top-level right-click menu, automatic FFmpeg setup, and minisign-verified in-app updates.
+**Use Standard when:** you want the Win11 top-level right-click menu, one-click FFmpeg setup, and minisign-verified in-app updates.
 
 ### Runtime dependencies
 

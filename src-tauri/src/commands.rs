@@ -1195,15 +1195,14 @@ pub fn open_window_for(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Resul
     }
 }
 
+/// Size of the progress toast. The page grows it when there is an error
+/// or a note to read.
+const TOAST: (f64, f64) = (340.0, 64.0);
+
+/// The toast draws its own ✕ and can be dragged by its body, so the
+/// system titlebar would only add height — more of it than the toast has.
 fn open_progress_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
-    let (pw, ph) = (380.0, 140.0);
-    // Trailing slash is important: svelte.config uses
-    // `trailingSlash: 'always'` so each route is prerendered to
-    // `build/<route>/index.html`, and the URL that SvelteKit's client
-    // router normalises against its registered routes is `/progress/`
-    // — NOT `/progress.html`, which 404s on the router even though
-    // the file is present on disk.
-    //
+    let (pw, ph) = TOAST;
     // `.visible(true)` is deliberate on macOS: when this window is
     // opened in response to a Services-flow pick (picker → preset →
     // here), the picker JS calls `getCurrentWindow().close()` the
@@ -1223,14 +1222,47 @@ fn open_progress_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Resu
         .inner_size(pw, ph)
         .resizable(false)
         .always_on_top(true)
-        .decorations(true)
         .visible(true);
+    #[cfg(windows)]
+    {
+        b = b.decorations(false);
+    }
     if let Some((x, y)) = position_near_cursor(app, pw, ph) {
         b = b.position(x, y);
     }
     let w = b.build()?;
+    #[cfg(target_os = "macos")]
+    integration::window_mac::drop_titlebar(&w);
     let _ = w.set_focus();
     Ok(())
+}
+
+/// Turn a dialog into the progress toast, in place and centred on where
+/// the dialog was. The dialogs do this instead of opening a second window
+/// because a second webview is unreliable on Windows (it can stay blank).
+#[tauri::command]
+pub fn become_toast(window: WebviewWindow) -> Result<(), String> {
+    let shrink = || -> tauri::Result<()> {
+        let scale = window.scale_factor()?;
+        let pos = window.outer_position()?.to_logical::<f64>(scale);
+        let size = window.outer_size()?.to_logical::<f64>(scale);
+        let (w, h) = TOAST;
+        // The dialog's own minimum would stop it shrinking.
+        window.set_min_size(None::<tauri::LogicalSize<f64>>)?;
+        window.set_resizable(false)?;
+        #[cfg(windows)]
+        window.set_decorations(false)?;
+        #[cfg(target_os = "macos")]
+        integration::window_mac::drop_titlebar(&window);
+        window.set_size(tauri::LogicalSize::new(w, h))?;
+        window.set_position(tauri::LogicalPosition::new(
+            pos.x + (size.width - w) / 2.0,
+            pos.y + (size.height - h) / 2.0,
+        ))?;
+        window.set_title("Offspring — Encoding")?;
+        window.set_always_on_top(true)
+    };
+    shrink().map_err(|e| e.to_string())
 }
 
 fn open_custom_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
@@ -1258,7 +1290,8 @@ fn open_custom_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result
 /// OS window appears (avoids a blank-frame flash); the frontend
 /// reveals it after first paint.
 fn open_modify_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
-    let (pw, ph) = (920.0, 760.0);
+    // Short enough for a 1080p laptop at 150% scaling (720 logical px).
+    let (pw, ph) = (980.0, 660.0);
     // visible(true): see comment on open_progress_window — when this
     // is opened from the macOS Services picker, the picker closes
     // itself the moment we return, and a deferred show() from the
@@ -1267,7 +1300,7 @@ fn open_modify_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result
     let mut b = job_window(app, "modify", job)
         .title("Offspring — Modify")
         .inner_size(pw, ph)
-        .min_inner_size(640.0, 520.0)
+        .min_inner_size(760.0, 500.0)
         .resizable(true)
         .focused(true)
         .visible(true);
@@ -1278,6 +1311,12 @@ fn open_modify_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result
     let _ = w.unminimize();
     let _ = w.set_focus();
     Ok(())
+}
+
+/// Picker → the settings window, like the last entry of the Windows menu.
+#[tauri::command]
+pub fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    open_main_window(&app).map_err(|e| e.to_string())
 }
 
 /// Picker → run a preset on the supplied files. Opens the progress
@@ -1336,17 +1375,12 @@ pub fn pick_run_tool(
 /// doesn't flash with a blank frame; the frontend reveals it after
 /// first paint.
 fn open_pick_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
-    // Two-column layout (Presets | Tools) wants more horizontal room
-    // than the original single-column 520. 760 fits comfortably with
-    // 8 tools on the right and a healthy preset list on the left
-    // without either column getting cramped. Height bumped to 620 so
-    // the default preset count fits without triggering a per-column
-    // scrollbar; columns still scroll independently when overflowed.
-    let (pw, ph) = (760.0, 620.0);
+    // Presets on the left, tools on the right; each column scrolls.
+    let (pw, ph) = (600.0, 470.0);
     let mut b = job_window(app, "pick", job)
         .title("Offspring")
         .inner_size(pw, ph)
-        .min_inner_size(620.0, 360.0)
+        .min_inner_size(480.0, 320.0)
         .resizable(true)
         .focused(true)
         .visible(false);
@@ -1369,7 +1403,7 @@ fn open_pick_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<(
 /// files in app state, then navigates this same webview to /progress/
 /// with the params baked into the URL.
 fn open_compare_grid_window(app: &tauri::AppHandle, job: PendingJob) -> anyhow::Result<()> {
-    let (pw, ph) = (440.0, 400.0);
+    let (pw, ph) = (460.0, 440.0);
     // visible(true): see comment on open_progress_window for why we
     // can't rely on a frontend-deferred show() in the Services-picker
     // flow.
@@ -1420,15 +1454,21 @@ pub fn open_main_window(app: &tauri::AppHandle) -> anyhow::Result<()> {
         // We don't use native file-drop in the main window — the settings
         // UI is pure HTML5 DnD — so disable the interception here.
         .disable_drag_drop_handler();
-    // Frameless on Windows: the frontend topbar doubles as the titlebar
-    // (manual drag + custom min/max/close controls), matching toqe and
-    // plaza. DWM keeps the native Win11 rounded corners + shadow since
-    // we don't touch `transparent`/`shadow`. macOS keeps its native
-    // titlebar + traffic lights — the frontend hides its window
-    // controls there.
+    // The frontend topbar doubles as the titlebar on both platforms
+    // (manual drag), matching toqe and plaza. Windows goes frameless with
+    // our own min/max/close; DWM keeps the native Win11 rounded corners
+    // and shadow since we don't touch `transparent`/`shadow`. macOS keeps
+    // its traffic lights, floated over the topbar.
     #[cfg(windows)]
     {
         b = b.decorations(false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        b = b
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(18.0, 38.0));
     }
     if let Some((x, y)) = position_near_cursor(app, pw, ph) {
         b = b.position(x, y);

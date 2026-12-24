@@ -103,7 +103,6 @@ export interface ToolsSettings {
   grayscale: GrayscaleTool;
   compare: CompareTool;
   overlay: OverlayTool;
-  trim: TrimTool;
   invert: InvertTool;
   make_square: MakeSquareTool;
   modify: ModifyTool;
@@ -134,13 +133,6 @@ export type MakeSquareFillMode = "transparent" | "edge_color";
 export interface MakeSquareTool {
   enabled: boolean;
   fill_mode: MakeSquareFillMode;
-}
-
-/** Trim tool: per-file frame-accurate trim. UI surfaces a "Trim..."
- *  entry in the right-click menu that opens a mini dialog asking for
- *  start/end frame counts. Output is `<stem>_trimmed.<ext>`. */
-export interface TrimTool {
-  enabled: boolean;
 }
 
 export interface SequenceTool {
@@ -263,7 +255,47 @@ export interface PendingJob {
   /** Set once the Custom dialog has been confirmed. */
   custom_preset: Preset | null;
   /** Set for tools that run straight away, without a dialog. */
-  tool: "merge" | "greyscale" | "compare" | "overlay" | "invert" | "make-square" | null;
+  tool: "merge" | "greyscale" | "compare" | "overlay" | "invert" | "make-square" | "modify" | null;
+}
+
+/** What the Modify dialog needs to know about a file up front. */
+export interface MediaInfo {
+  width: number;
+  height: number;
+  is_image: boolean;
+  has_audio: boolean;
+  fps: number;
+  /** 0 for images, and when the frames can't be counted. */
+  frames: number;
+}
+
+/** How frames are made up when the speed changes: repeat or drop them,
+ *  cross-fade neighbours, or synthesise new ones (slow). */
+export type SpeedInterp = "drop" | "blend" | "motion";
+export type SquareFill = "black" | "white" | "transparent";
+
+/** Everything the Modify dialog can ask for. Mirrors `ModifySpec` in
+ *  ffmpeg.rs. */
+export interface ModifySpec {
+  /** x, y, width, height in source pixels. */
+  crop_rect: [number, number, number, number] | null;
+  flip_h: boolean;
+  flip_v: boolean;
+  /** Clockwise degrees. */
+  rotate: 0 | 90 | 180 | 270;
+  grayscale: boolean;
+  invert: boolean;
+  square: SquareFill | null;
+  /** Frames to take off the front and the back of every file. */
+  trim_start: number;
+  trim_end: number;
+  /** Frames to cut out of the middle, both ends included. */
+  cut: [number, number] | null;
+  speed: number | null;
+  interp: SpeedInterp;
+  reverse: boolean;
+  remove_audio: boolean;
+  overwrite: boolean;
 }
 
 export interface ProgressEvent {

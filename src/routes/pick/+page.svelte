@@ -1,80 +1,75 @@
 <script lang="ts">
-  // macOS Services picker. The flow:
-  //   1. User selects files in Finder + right-clicks → Services → Offspring…
-  //   2. Rust's NSServices provider opens this window with files queued
-  //      as this window's pending job
-  //   3. We fetch the pending files + the enabled presets via Tauri,
-  //      render the list, and on click route to either:
-  //        - pick_run_preset (instant convert)
-  //        - pick_run_tool   (opens a tool dialog window)
-  //   4. Picker window closes itself after dispatch.
-  //
-  // Visual style is intentionally spartan — this isn't the main app,
-  // it's a quick action picker. Looks closest to Spotlight / macOS
-  // Services menu typography rather than the full Offspring UI.
+  // The Mac's stand-in for the Windows right-click menu: Finder hands the
+  // files over through Services → Offspring…, this window asks what to do
+  // with them, then closes itself. Same presets, tools and rules as the
+  // menus Windows builds in context_menu.rs and shell-ext.
 
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import * as api from "$lib/api";
   import type { Preset, ToolsSettings } from "$lib/types";
+  import Neaticon from "$lib/components/Neaticon.svelte";
 
   let files = $state<string[]>([]);
   let presets = $state<Preset[]>([]);
+  let toolSettings = $state<ToolsSettings | undefined>();
+  let digits = $state(4);
   let loading = $state(true);
   let busy = $state(false);
   let err = $state<string | null>(null);
 
-  // Tools the picker offers. Mirrors the full Windows context-menu
-  // surface (context_menu.rs) so feature parity is one-for-one. Each
-  // entry maps to a `pick_run_tool` invocation; Rust either opens a
-  // dialog (Modify, Trim) or runs the encoder directly + opens the
-  // progress window (the remaining five).
-  // Sourced from api.ts rather than redeclared here so the picker can't
-  // offer a tool the `pick_run_tool` command doesn't accept.
-  type ToolId = api.PickTool;
-  //
-  // `needs` hides a tool that could only answer this selection with an
-  // error message.
-  const isImage = (f: string) => /\.(png|jpe?g|webp|avif|bmp|tiff?|exr)$/i.test(f);
-  const several = (f: string[]) => f.length > 1;
-  const onlyImages = (f: string[]) => f.every(isImage);
-  const someVideo = (f: string[]) => !f.every(isImage);
-  const TOOLS: {
-    id: ToolId;
-    label: string;
-    hint: string;
-    needs?: (files: string[]) => boolean;
-  }[] = [
-    { id: "grayscale",   label: "Greyscale",    hint: "Convert to black and white" },
-    { id: "overlay",     label: "Overlay",      hint: "Burn filename / timecode / custom text into the file" },
-    { id: "merge",       label: "Merge",        hint: "Join the selected videos into one", needs: (f) => several(f) && someVideo(f) },
-    { id: "compare",     label: "Compare…",     hint: "Side-by-side (2 files) or grid (3+ files)", needs: several },
-    { id: "trim",        label: "Trim…",        hint: "Strip frames from the start, end or middle", needs: someVideo },
-    { id: "invert",      label: "Invert",       hint: "Flip RGB to create a negative", needs: onlyImages },
-    { id: "make_square", label: "Make Square",  hint: "Pad the shorter edge to a square", needs: onlyImages },
-    { id: "modify",      label: "Modify…",      hint: "Crop, rotate, flip, reverse, remove audio" },
-  ];
+  // Offer only what can work on this selection: an entry that could just
+  // answer with an error is noise.
+  type Kind = "image" | "gif" | "audio" | "video";
+  function kindOf(f: string): Kind {
+    if (/\.(png|jpe?g|webp|avif|bmp|tiff?|exr|hei[cf])$/i.test(f)) return "image";
+    if (/\.gif$/i.test(f)) return "gif";
+    if (/\.(mp3|m4a|aac|wav|flac|ogg|opus|wma|aiff?)$/i.test(f)) return "audio";
+    return "video";
+  }
+  const kinds = $derived(new Set(files.map(kindOf)));
+  const has = (...k: Kind[]) => k.some((x) => kinds.has(x));
+  // A numbered image may be a frame of a render, which video presets take.
+  // Only the formats renders come in: IMG_2041.HEIC is just a photo.
+  const numbered = $derived(
+    files.some((f) => new RegExp(`\\d{${digits},}\\.(png|jpe?g|exr|tiff?|bmp|webp)$`, "i").test(f)),
+  );
 
-  // The per-tool switches from the Tools tab. The Windows menus have
-  // always honoured these; this picker listed every tool regardless.
-  let toolSettings = $state<ToolsSettings | undefined>();
-  const tools = $derived(
-    TOOLS.filter((t) => toolSettings?.[t.id]?.enabled !== false && (t.needs?.(files) ?? true)),
+  const shownPresets = $derived(
+    presets.filter((p) => {
+      const format: string = p.format;
+      if (format === "image") return has("image");
+      if (format === "audio") return has("audio", "video");
+      return has("video", "gif") || numbered;
+    }),
+  );
+
+  const TOOLS: { id: api.PickTool; label: string; hint: string; fits: () => boolean }[] = [
+    { id: "modify", label: "Modify…", hint: "Crop, turn, trim and more", fits: () => has("video", "gif", "image") },
+    { id: "merge", label: "Merge", hint: "Join end to end", fits: () => files.length > 1 && has("video", "gif") },
+    { id: "compare", label: "Compare", hint: "Side by side", fits: () => files.length > 1 && has("video", "gif", "image") },
+    { id: "overlay", label: "Overlay", hint: "Burn in names and guides", fits: () => has("video", "gif", "image") },
+    { id: "grayscale", label: "Greyscale", hint: "", fits: () => has("video", "gif", "image") },
+    { id: "invert", label: "Invert", hint: "", fits: () => has("image") },
+    { id: "make_square", label: "Make Square", hint: "", fits: () => has("image") },
+  ];
+  const shownTools = $derived(
+    TOOLS.filter((t) => toolSettings?.[t.id]?.enabled !== false && t.fits()),
   );
 
   onMount(async () => {
     try {
-      const [job, allPresets, settings] = await Promise.all([
+      const [job, all, settings] = await Promise.all([
         api.getPendingJob(),
         api.listPresets(),
         api.getSettings(),
       ]);
       files = job.files;
       toolSettings = settings.tools;
-      presets = allPresets.filter((p) => p.enabled);
+      digits = settings.tools?.sequence.min_digits ?? 4;
+      presets = all.filter((p) => p.enabled);
       loading = false;
-      // Reveal the window after first paint to avoid a blank-frame
-      // flash (matches the pattern used by other Offspring dialogs).
+      // Reveal the window after first paint to avoid a blank-frame flash.
       const w = getCurrentWindow();
       await w.show();
       await w.setFocus();
@@ -84,11 +79,11 @@
     }
   });
 
-  async function runPreset(p: Preset) {
+  async function run(start: () => Promise<void>) {
     if (busy) return;
     busy = true;
     try {
-      await api.pickRunPreset(files, p.id);
+      await start();
       await getCurrentWindow().close();
     } catch (e) {
       err = String(e);
@@ -96,210 +91,96 @@
     }
   }
 
-  async function runTool(tool: ToolId) {
-    if (busy) return;
-    busy = true;
-    try {
-      await api.pickRunTool(files, tool);
-      await getCurrentWindow().close();
-    } catch (e) {
-      err = String(e);
-      busy = false;
-    }
+  // Arrow keys walk the entries like a menu; Escape leaves.
+  let menu = $state<HTMLElement | null>(null);
+  function onKey(e: KeyboardEvent) {
+    if (e.key === "Escape") return void getCurrentWindow().close();
+    const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    if (!step || !menu) return;
+    e.preventDefault();
+    const items = [...menu.querySelectorAll<HTMLButtonElement>("button.item")];
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    items[(at + step + items.length) % items.length]?.focus();
   }
 </script>
 
+<svelte:window onkeydown={onKey} />
+
 <main class="pick">
-  <header>
-    <h1>Offspring</h1>
-    <p class="sub">
-      {#if files.length === 0}
-        No files selected
-      {:else if files.length === 1}
-        {fileName(files[0])}
-      {:else}
-        {files.length} files selected
-      {/if}
-    </p>
-  </header>
+  <p class="what" title={files.join("\n")}>
+    {#if files.length === 1}
+      {files[0].split(/[\\/]/).pop()}
+    {:else}
+      {files.length} files
+    {/if}
+  </p>
 
-  {#if loading}
-    <p class="muted center">Loading…</p>
-  {:else if err}
-    <p class="err">{err}</p>
-  {:else}
-    <div class="columns">
-      <section class="col col-presets">
+  {#if err}<p class="err">{err}</p>{/if}
+  {#if !loading}
+    <div class="columns" bind:this={menu}>
+      <section>
         <h2>Presets</h2>
-        {#if presets.length === 0}
-          <p class="muted tiny">No presets enabled. Add one in Settings.</p>
+        {#each shownPresets as p (p.id)}
+          <button class="item" disabled={busy} onclick={() => run(() => api.pickRunPreset(files, p.id))}>
+            <span class="fmt-tag {p.format}">{p.format.toUpperCase()}</span>
+            <span class="label">{p.name}</span>
+          </button>
         {:else}
-          <ul>
-            {#each presets as p (p.id)}
-              <li>
-                <button
-                  class="row"
-                  disabled={busy}
-                  onclick={() => runPreset(p)}
-                >
-                  <span class="fmt-tag {p.format}">{p.format.toUpperCase()}</span>
-                  <span class="name">{p.name}</span>
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
+          <p class="tiny empty">No preset fits {files.length === 1 ? "this file" : "these files"}.</p>
+        {/each}
       </section>
-
-      <section class="col col-tools">
+      <section>
         <h2>Tools</h2>
-        <ul>
-          {#each tools as t (t.id)}
-            <li>
-              <button
-                class="row tool"
-                disabled={busy}
-                onclick={() => runTool(t.id)}
-              >
-                <span class="name">{t.label}</span>
-                <span class="hint">{t.hint}</span>
-              </button>
-            </li>
-          {/each}
-        </ul>
+        {#each shownTools as t (t.id)}
+          <button class="item" disabled={busy} onclick={() => run(() => api.pickRunTool(files, t.id))}>
+            <span class="label">{t.label}</span>
+            <span class="tiny">{t.hint}</span>
+          </button>
+        {:else}
+          <p class="tiny empty">No tool fits {files.length === 1 ? "this file" : "these files"}.</p>
+        {/each}
+        <button class="item settings" disabled={busy} onclick={() => run(() => api.openMainWindow())}>
+          <Neaticon name="gear-setting" />
+          <span class="label">Offspring settings</span>
+        </button>
       </section>
     </div>
   {/if}
 </main>
 
-<script module lang="ts">
-  function fileName(path: string): string {
-    // Strip directories — path can be / or \ separated depending on
-    // where Finder hands it over. Both work.
-    const i = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-    return i >= 0 ? path.slice(i + 1) : path;
-  }
-</script>
-
 <style>
-  :global(html), :global(body) {
-    margin: 0;
-    background: #1c1c1e;
-    color: #f5f5f7;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-  .pick {
-    padding: 16px 18px 18px;
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-    box-sizing: border-box;
-    gap: 12px;
-  }
-  .columns {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 18px;
-    flex: 1;
-    min-height: 0; /* let children scroll */
-  }
-  .col {
-    min-height: 0;
-    overflow-y: auto;
-  }
-  .col-presets {
-    border-right: 1px solid #2c2c2e;
-    padding-right: 14px;
-  }
-  .tiny {
-    font-size: 11px;
-    margin: 4px 0 0;
-  }
-  header h1 {
-    font-size: 16px;
-    margin: 0 0 2px;
+  .pick { height: 100vh; display: flex; flex-direction: column; background: var(--c-surface); }
+  .what {
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--c-border);
     font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .sub {
-    margin: 0;
-    font-size: 12px;
-    color: #98989d;
-  }
-  h2 {
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: #8e8e93;
-    margin: 0 0 6px;
-    font-weight: 600;
-  }
-  section {
-    display: flex;
-    flex-direction: column;
-  }
-  ul {
-    list-style: none;
-    padding: 0;
-    margin: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .row {
+  .err { padding: 10px 18px 0; color: var(--c-danger); font-size: var(--fs-12); }
+  .columns { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; }
+  section { min-height: 0; overflow-y: auto; padding: 10px 8px; display: flex; flex-direction: column; gap: 1px; }
+  section + section { border-left: 1px solid var(--c-border); background: var(--c-surface-2); }
+  h2 { padding: 0 10px 6px; font-size: var(--fs-12); font-weight: 500; color: var(--c-text-3); }
+  .item {
+    flex: none;
+    justify-content: flex-start;
+    gap: 9px;
     width: 100%;
-    text-align: left;
+    padding: 4px 10px;
+    border: none;
+    border-radius: var(--r-md);
     background: transparent;
-    color: inherit;
-    border: 0;
-    padding: 8px 10px;
-    border-radius: 6px;
-    font: inherit;
-    font-size: 13px;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 10px;
+    box-shadow: none;
+    font-size: var(--fs-13);
+    font-weight: 400;
+    color: var(--c-text);
   }
-  .row:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.08);
-  }
-  .row:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-  .row.tool {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-  }
-  .fmt-tag {
-    font-size: 10px;
-    padding: 2px 5px;
-    border-radius: 3px;
-    background: #3a3a3c;
-    color: #f5f5f7;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-  }
-  .fmt-tag.mp4 { background: #0a84ff; }
-  .fmt-tag.gif { background: #ff9f0a; color: #1c1c1e; }
-  .fmt-tag.image { background: #30d158; color: #1c1c1e; }
-  .fmt-tag.prores { background: #bf5af2; }
-  .name {
-    flex: 1;
-  }
-  .hint {
-    font-size: 11px;
-    color: #8e8e93;
-  }
-  .muted {
-    color: #8e8e93;
-    font-size: 12px;
-  }
-  .center { text-align: center; padding: 20px; }
-  .err {
-    color: #ff453a;
-    font-size: 12px;
-  }
+  .item:hover { background: var(--c-primary-tint); }
+  .item:focus-visible { background: var(--c-primary-tint); box-shadow: inset 0 0 0 1.5px var(--c-primary); }
+  .item:active { transform: none; }
+  .label { flex: 1; min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .settings { margin-top: auto; color: var(--c-text-3); }
+  .empty { padding: 4px 10px; }
 </style>

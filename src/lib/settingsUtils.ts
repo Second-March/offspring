@@ -22,7 +22,6 @@ export function ensureTools(settings: Settings): void {
   if (!t.merge) t.merge = { enabled: true };
   if (!t.grayscale) t.grayscale = { enabled: true };
   if (!t.compare) t.compare = { enabled: true };
-  if (!t.trim) t.trim = { enabled: true };
   if (!t.invert) t.invert = { enabled: true, clamp: false };
   if (t.invert.clamp == null) t.invert.clamp = false;
   if (!t.make_square) t.make_square = { enabled: true, fill_mode: "transparent" };

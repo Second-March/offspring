@@ -4,8 +4,8 @@ Offspring is released under the [MIT License](./LICENSE).
 
 ## FFmpeg
 
-Offspring does **not** bundle FFmpeg. On first install, the installer offers to
-download a static FFmpeg build into `%LOCALAPPDATA%\Offspring\ffmpeg\` — from
+Offspring does **not** bundle FFmpeg. On request, the app downloads a static
+FFmpeg build into `%LOCALAPPDATA%\Offspring\ffmpeg\` — from
 [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) on Windows and
 [evermeet.cx](https://evermeet.cx/ffmpeg/) on macOS. Users may also point
 Offspring at a pre-existing FFmpeg installation via the in-app Settings panel.
@@ -27,6 +27,12 @@ covers only the Rust + Svelte code in this repository.
 Rust crates used by the app are listed in [`src-tauri/Cargo.toml`](./src-tauri/Cargo.toml).
 Each crate retains its upstream license. A complete attribution list can be
 generated with `cargo about` if a distribution requires one.
+
+## Fonts
+
+Funnel Sans and Funnel Display, © 2023 The Funnel Project Authors, are bundled
+in [`static/fonts/`](../static/fonts/) under the
+[SIL Open Font License 1.1](../static/fonts/OFL-Funnel.txt).
 
 ## Icon assets
 

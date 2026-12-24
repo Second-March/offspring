@@ -2,7 +2,6 @@
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { LogicalSize } from "@tauri-apps/api/dpi";
   import FormatFields from "$lib/components/FormatFields.svelte";
   import * as api from "$lib/api";
   import type { Preset } from "$lib/types";
@@ -10,6 +9,7 @@
   let preset = $state<Preset | null>(null);
   let files = $state<string[]>([]);
   let encoding = $state(false);
+  let startError = $state("");
 
   onMount(async () => {
     // Reveal the window once WebView2 has actually painted the first
@@ -36,26 +36,14 @@
       await api.prepareCustomEncode(snap);
     } catch (err) {
       encoding = false;
-      alert(`Couldn't start encode:\n${err}`);
+      startError = String(err);
       return;
     }
 
-    // Reuse THIS window instead of opening a new "progress" window. On
-    // Windows WebView2, opening a second webview in the same Tauri
-    // instance while the first is still alive has been unreliable —
-    // the second window shows up blank white. Navigating the existing
-    // webview via SvelteKit's client-side router is instant, keeps one
-    // webview alive for the whole session, and sidesteps the bug.
-    const w = getCurrentWindow();
-    try {
-      await w.setResizable(false);
-      await w.setSize(new LogicalSize(420, 160));
-      await w.setTitle("Offspring — Encoding");
-      await w.setAlwaysOnTop(true);
-    } catch {
-      // Resizing/re-titling is cosmetic; if it fails (e.g. capability
-      // denied in a future config), we still want to navigate.
-    }
+    // Turn THIS window into the progress toast. Opening a second webview
+    // while the first is alive is unreliable on Windows (it can stay
+    // blank), and reusing it is instant.
+    await api.becomeToast().catch(() => {});
     await goto("/progress/");
   }
 
@@ -85,6 +73,7 @@
       <FormatFields {preset} />
     </div>
 
+    {#if startError}<p class="tiny error">Couldn't start: {startError}</p>{/if}
     <footer class="bottom">
       <button class="ghost" onclick={cancel}>Cancel</button>
       <button class="primary" onclick={startEncode} disabled={encoding || files.length === 0}>
@@ -124,6 +113,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .error { color: var(--c-danger); }
   .fields { padding: 10px 12px; overflow-y: auto; min-height: 0; flex: 1; }
   .bottom {
     display: flex;

@@ -1,6 +1,7 @@
 <script lang="ts">
   import * as api from "$lib/api";
-  import type { Settings, FfmpegStatus, UpdateInfo } from "$lib/types";
+  import type { Settings, FfmpegStatus, SequenceTool, UpdateInfo } from "$lib/types";
+  import { ensureTools } from "$lib/settingsUtils";
   import type { ConfirmSpec } from "./ConfirmDialog.svelte";
   import Neaticon from "./Neaticon.svelte";
 
@@ -51,6 +52,12 @@
     onShowMacosHint: () => void;
     showDialog: (spec: ConfirmSpec) => void;
   } = $props();
+
+  function changeSequence(change: (s: SequenceTool) => void) {
+    ensureTools(settings);
+    change(settings.tools!.sequence);
+    void onSaveSettings();
+  }
 
   /** alert() replacement — same visual language as every other dialog. */
   function notify(title: string, message: string) {
@@ -360,6 +367,59 @@
   {/if}
 
   <div class="card">
+    <h3>Image sequences</h3>
+    <div class="card-stack card-row">
+      <label class="inline">
+        <input
+          type="checkbox"
+          checked={settings.tools?.sequence.enabled ?? true}
+          onchange={(e) => {
+            const on = e.currentTarget.checked;
+            changeSequence((s) => (s.enabled = on));
+          }}
+        />
+        <span>Turn numbered frames into one clip</span>
+      </label>
+      <p class="muted tiny">
+        Right-click any frame of <code>render_0001.png</code>, <code>render_0002.png</code>… and
+        pick a GIF or video preset to encode the whole run. Image presets convert just the files
+        you selected. If frames are missing, the one before is held and you're told which.
+      </p>
+      {#if settings.tools?.sequence.enabled ?? true}
+        <div class="pair">
+          <label>
+            Frame rate, when the preset has none
+            <select
+              value={String(settings.tools?.sequence.default_fps ?? 24)}
+              onchange={(e) => {
+                const v = parseFloat(e.currentTarget.value);
+                changeSequence((s) => (s.default_fps = v));
+              }}
+            >
+              {#each [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60] as f (f)}
+                <option value={String(f)}>{f} fps</option>
+              {/each}
+            </select>
+          </label>
+          <label title="Keeps version tags like v01 from being taken for frame numbers.">
+            Digits a frame number needs
+            <input
+              type="number"
+              value={settings.tools?.sequence.min_digits ?? 4}
+              onchange={(e) => {
+                const el = e.currentTarget;
+                const v = Math.min(10, Math.max(1, parseInt(el.value, 10) || 4));
+                el.value = String(v);
+                changeSequence((s) => (s.min_digits = v));
+              }}
+            />
+          </label>
+        </div>
+      {/if}
+    </div>
+  </div>
+
+  <div class="card">
     <h3>Updates</h3>
     <p class="muted tiny">
       Current version: <strong>{currentVersion || "…"}</strong>
@@ -441,6 +501,8 @@
 </div>
 
 <style>
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; max-width: 460px; }
+  .pair label { display: flex; flex-direction: column; justify-content: space-between; gap: 4px; margin: 0; }
   .settings-pane {
     display: grid;
     gap: 10px;

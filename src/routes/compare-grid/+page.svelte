@@ -2,8 +2,8 @@
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { LogicalSize } from "@tauri-apps/api/dpi";
   import * as api from "$lib/api";
+  import Segmented from "$lib/components/Segmented.svelte";
 
   let files = $state<string[]>([]);
   // Square-ish default: ceil(sqrt(N)). Filled in after files arrive
@@ -30,34 +30,56 @@
       // Cosmetic only — dialog still works if any of these capabilities
       // is denied in a future config.
     }
-    files = (await api.getPendingJob()).files;
+    // The encoder sorts the same way, so the numbers in the drawing match.
+    const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+    const name = (p: string) => p.split(/[\\/]/).pop() ?? p;
+    files = (await api.getPendingJob()).files.sort((a, b) => byName.compare(name(a), name(b)));
     if (files.length >= 3) {
       cols = Math.max(2, Math.ceil(Math.sqrt(files.length)));
     }
   });
 
   const rows = $derived(files.length > 0 ? Math.ceil(files.length / cols) : 0);
-  const emptySlots = $derived(cols * rows - files.length);
   const valid = $derived(files.length >= 2 && cols >= 1 && cols <= files.length);
+
+  // Height of each file at a width of 1. Read in the background, 16:9 until
+  // then, so the drawing below matches the real result.
+  let heights = $state<number[]>([]);
+  $effect(() => {
+    void (async () => {
+      for (const [i, f] of files.entries()) {
+        const m = await api.mediaInfo(f).catch(() => null);
+        heights[i] = m && m.width > 0 ? m.height / m.width : 9 / 16;
+      }
+    })();
+  });
+  const heightOf = (i: number) => heights[i] ?? 9 / 16;
+
+  // Same packing as `encode_compare_grid_files`: rows of equal cells shaped
+  // like the first file, or each file under whichever column is shortest.
+  const cells = $derived.by(() => {
+    if (layout === "grid") {
+      const h = heightOf(0);
+      return files.map((_, i) => ({ x: i % cols, y: Math.floor(i / cols) * h, h }));
+    }
+    const filled = new Array(cols).fill(0);
+    return files.map((_, i) => {
+      const x = filled.indexOf(Math.min(...filled));
+      const cell = { x, y: filled[x], h: heightOf(i) };
+      filled[x] += cell.h;
+      return cell;
+    });
+  });
+  const canvasH = $derived(Math.max(0.1, ...cells.map((c) => c.y + c.h)));
 
   async function startCompareGrid() {
     if (!valid) return;
     encoding = true;
     const c = Math.max(1, Math.min(files.length, Math.floor(cols)));
-    // Reshape THIS window into the progress window — same pattern
-    // every dialog uses (opening a second webview in the same Tauri
-    // instance is unreliable on Windows WebView2; blank-second-window
-    // bug). The progress route reads `mode` / `cols` / `layout` from
-    // the URL and dispatches to `encodeCompareGrid`.
-    const w = getCurrentWindow();
-    try {
-      await w.setResizable(false);
-      await w.setSize(new LogicalSize(420, 160));
-      await w.setTitle("Offspring — Compare Grid");
-      await w.setAlwaysOnTop(true);
-    } catch {
-      // Cosmetic only — fall through to navigation regardless.
-    }
+    // Turn THIS window into the progress toast. Opening a second webview
+    // while the first is alive is unreliable on Windows (it can stay
+    // blank), and reusing it is instant.
+    await api.becomeToast().catch(() => {});
     const url = `/progress/?mode=compare-grid&cols=${c}&layout=${layout}`;
     await goto(url);
   }
@@ -68,123 +90,64 @@
 </script>
 
 <main class="shell">
-  <header>
-    <h1>Compare grid</h1>
-    <p class="muted tiny">
-      Arrange {files.length} clip{files.length === 1 ? "" : "s"} into a
-      grid for side-by-side review. Output keeps the first clip's aspect
-      per cell and is named <code>&lt;first-stem&gt;_grid.mp4</code>.
-    </p>
-  </header>
-
-  {#if files.length > 0}
-    <div class="card files">
-      <div class="tiny muted">{files.length} file{files.length === 1 ? "" : "s"}</div>
-      {#each files as f}
-        <div class="file">{f.split(/[\\/]/).pop()}</div>
+  <!-- The result, drawn to scale. Numbers follow filename order. -->
+  <div class="stage">
+    <svg viewBox="0 0 {cols * 100} {canvasH * 100}" role="img" aria-label="{files.length} files in {cols} columns">
+      <rect width={cols * 100} height={canvasH * 100} fill="#111" />
+      {#each cells as c, i (i)}
+        <g transform="translate({c.x * 100} {c.y * 100})">
+          <rect x="1" y="1" width="98" height={Math.max(0, c.h * 100 - 2)} rx="2" />
+          <text x="50" y={c.h * 50} font-size={Math.min(26, c.h * 50)}>{i + 1}</text>
+        </g>
       {/each}
-    </div>
-  {/if}
+    </svg>
+  </div>
 
-  <div class="card fields">
-    <label class="field">
-      <span>Columns ({rows} row{rows === 1 ? "" : "s"}{emptySlots > 0 ? `, ${emptySlots} empty slot${emptySlots === 1 ? "" : "s"} filled with black` : ""})</span>
-      <input
-        type="number"
-        min="1"
-        max={files.length}
-        step="1"
-        bind:value={cols}
-        onkeydown={(e) => { if (e.key === "Enter") void startCompareGrid(); }}
-      />
+  <div class="controls">
+    <label class="cols">
+      Columns
+      <span class="stepper">
+        <button onclick={() => (cols = Math.max(1, cols - 1))} disabled={cols <= 1} aria-label="Fewer columns">−</button>
+        <output>{cols}</output>
+        <button onclick={() => (cols = Math.min(files.length, cols + 1))} disabled={cols >= files.length} aria-label="More columns">+</button>
+      </span>
     </label>
-
-    <fieldset class="layout">
-      <legend>Layout</legend>
-      <label class="inline">
-        <input type="radio" name="layout" value="grid" bind:group={layout} />
-        <span><strong>Grid</strong> — uniform cells, each clip aspect-fit with black bars</span>
-      </label>
-      <label class="inline">
-        <input type="radio" name="layout" value="mosaic" bind:group={layout} />
-        <span><strong>Mosaic</strong> — masonry pack: each clip keeps its aspect, columns fill shortest-first to minimise gaps</span>
-      </label>
-    </fieldset>
+    <Segmented
+      label="Layout"
+      bind:value={layout}
+      options={[
+        { value: "grid", label: "Even grid" },
+        { value: "mosaic", label: "Fit each shape" },
+      ]}
+    />
   </div>
 
   <footer class="bottom">
+    <span class="tiny">{files.length} files, {layout === "grid" ? `${cols} × ${rows}` : `${cols} columns`}</span>
     <button class="ghost" onclick={cancel}>Cancel</button>
     <button class="primary" onclick={startCompareGrid} disabled={encoding || !valid}>
-      {encoding ? "Starting…" : `Compare ${cols}×${rows}`}
+      {encoding ? "Starting…" : "Compare"}
     </button>
   </footer>
 </main>
 
 <style>
-  .shell {
-    padding: 12px 14px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    height: 100vh;
-    box-sizing: border-box;
-    background: var(--c-surface);
-  }
-  header h1 { font-size: var(--fs-16); margin-bottom: 0; }
-  .files {
-    max-height: 72px;
-    overflow-y: auto;
-    padding: 6px 10px;
-  }
-  .file {
-    font-family: var(--font-mono);
-    font-size: var(--fs-12);
-    padding: 1px 0;
-    color: var(--c-text-2);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .fields {
-    padding: 10px 12px;
-    overflow-y: auto;
-    min-height: 0;
+  .shell { height: 100vh; padding: 14px; display: flex; flex-direction: column; gap: 12px; background: var(--c-surface); }
+  .stage {
     flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
+    min-height: 0;
+    padding: 12px;
+    border-radius: var(--r-lg);
+    background: var(--c-surface-2);
   }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .field input[type="number"] {
-    width: 100%;
-    box-sizing: border-box;
-  }
-  .layout {
-    border: 1px solid var(--c-border);
-    border-radius: var(--r-md);
-    padding: 8px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .layout legend {
-    padding: 0 4px;
-    font-size: var(--fs-12);
-    color: var(--c-text-2);
-  }
-  .inline {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .bottom {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: auto;
-  }
+  svg { width: 100%; height: 100%; }
+  g rect { fill: var(--c-primary-tint); transition: height var(--dur-base) var(--ease-standard); }
+  g text { fill: #0D47A1; text-anchor: middle; dominant-baseline: central; font-family: var(--font-display); font-weight: 500; }
+  .controls { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 16px; }
+  .cols { display: flex; align-items: center; gap: 8px; margin: 0; }
+  .stepper { display: flex; align-items: center; gap: 2px; }
+  .stepper button { width: 28px; min-height: 28px; padding: 0; font-size: var(--fs-16); }
+  output { min-width: 24px; text-align: center; font-size: var(--fs-14); color: var(--c-text); font-variant-numeric: tabular-nums; }
+  .bottom { display: flex; align-items: center; gap: 8px; }
+  .bottom .tiny { flex: 1; }
 </style>

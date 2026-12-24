@@ -1,7 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import type { Preset, Settings, FfmpegStatus, PendingJob, ProgressEvent, UpdateInfo } from "./types";
+import type {
+  FfmpegStatus,
+  MediaInfo,
+  ModifySpec,
+  PendingJob,
+  Preset,
+  ProgressEvent,
+  Settings,
+  UpdateInfo,
+} from "./types";
 
 export const listPresets = () => invoke<Preset[]>("list_presets");
 /** Full save: writes presets.json AND rewrites shell integration
@@ -67,7 +76,7 @@ export const pickRunPreset = (files: string[], preset_id: string) =>
 
 /** macOS Services picker: run the chosen tool on the pasted files.
  *
- *  "modify" / "trim" open a dialog window; "compare" opens the grid
+ *  "modify" opens a dialog window; "compare" opens the grid
  *  dialog for 3+ files and encodes directly for exactly 2; the rest
  *  encode directly and open the progress window. Must stay in sync
  *  with the `match tool.as_str()` arms in `commands.rs::pick_run_tool`
@@ -77,10 +86,12 @@ export type PickTool =
   | "overlay"
   | "merge"
   | "compare"
-  | "trim"
   | "invert"
   | "make_square"
   | "modify";
+
+/** Open (or focus) the settings window. */
+export const openMainWindow = () => invoke<void>("show_main_window");
 
 export const pickRunTool = (files: string[], tool: PickTool) =>
   invoke<void>("pick_run_tool", { files, tool });
@@ -161,85 +172,38 @@ export const encodeInvert = (files: string[]) =>
 export const encodeMakeSquare = (files: string[]) =>
   invoke<void>("encode_make_square", { files });
 
-/** How frames are resampled after a Modify speed change. "drop" is
- *  plain frame drop/duplication, "blend" cross-fades neighbours, and
- *  "motion" runs motion-compensated interpolation (slow). */
-export type SpeedInterp = "drop" | "blend" | "motion";
+/** Run the Modify tool on every file, with the changes last passed to
+ *  `prepareModify` from this window. */
+export const encodeModify = (files: string[]) => invoke<void>("encode_modify", { files });
 
-/** Modify tool: per-file crop + optional flip / reverse / speed /
- *  overwrite. Same set of transforms applied to every file. `cropW=0`
- *  and `cropH=0` means "no crop, only the other transforms".
- *  `speed=1` means "don't retime", and `interp` is ignored in that
- *  case. */
-export const encodeModify = (
-  files: string[],
-  cropX: number,
-  cropY: number,
-  cropW: number,
-  cropH: number,
-  flipH: boolean,
-  flipV: boolean,
-  reverse: boolean,
-  removeAudio: boolean,
-  rotate: number,
-  trimStartSec: number,
-  trimEndSec: number,
-  speed: number,
-  interp: SpeedInterp,
-  overwrite: boolean,
-) =>
-  invoke<void>("encode_modify", {
-    files,
-    cropX,
-    cropY,
-    cropW,
-    cropH,
-    flipH,
-    flipV,
-    reverse,
-    removeAudio,
-    rotate,
-    trimStartSec,
-    trimEndSec,
-    speed,
-    interp,
-    overwrite,
-  });
+/** Keep the Modify dialog's choices with this window, ahead of it turning
+ *  into the progress toast. */
+export const prepareModify = (spec: ModifySpec) => invoke<void>("prepare_modify", { spec });
 
-/** Probe (width, height) of a file. Returns null when ffprobe can't
- *  read it. The Crop dialog uses this to set up coordinate mapping. */
-export const probeDimensions = (path: string) =>
-  invoke<[number, number] | null>("probe_dimensions", { path });
+/** Shrink this dialog into the progress toast. Call before going to
+ *  /progress/. */
+export const becomeToast = () => invoke<void>("become_toast");
 
-/** Extract one preview frame to a JPEG and return its absolute path.
- *  The Crop dialog calls this when WebView2 can't decode a video
- *  natively (ProRes / DNxHD / weird MKVs); the result is displayed
- *  via `<img>` instead of `<video>`. */
+/** Size, length and streams of a file; null when it can't be read. */
+export const mediaInfo = (path: string) => invoke<MediaInfo | null>("media_info", { path });
+
+/** One frame of a file as a JPEG, for formats the webview can't show.
+ *  Returns its path. */
 export const extractPreviewFrame = (path: string, timeSeconds: number) =>
   invoke<string>("extract_preview_frame", { path, timeSeconds });
 
-/** Trim encode: strip `startFrames` from the front and `endFrames`
- *  from the back of each input, and optionally cut the inclusive
- *  range `[removeFrom, removeTo]` from the middle. Per-file
- *  independent — the same set of values is applied to each input's
- *  own timeline. Output is `<stem>_trimmed.<ext>` next to each source.
- *  Pass `null` (or omit) for `removeFrom`/`removeTo` to skip the
- *  middle cut; both must be set and in non-inverted order for the
- *  cut to actually run. */
-export const encodeTrim = (
-  files: string[],
-  startFrames: number,
-  endFrames: number,
-  removeFrom?: number | null,
-  removeTo?: number | null,
-) =>
-  invoke<void>("encode_trim", {
-    files,
-    startFrames,
-    endFrames,
-    removeFrom: removeFrom ?? null,
-    removeTo: removeTo ?? null,
-  });
+/** A small copy of a video the webview can't play (ProRes, GIF, MKV…),
+ *  frame for frame. Returns its path; progress arrives on
+ *  `onPreviewProgress`. */
+export const makePreviewClip = (path: string) => invoke<string>("make_preview_clip", { path });
+
+export function onPreviewProgress(fn: (fraction: number) => void): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<number>("preview-progress", (e) => fn(e.payload));
+}
+
+/** Save one frame beside the video. Returns the new file's name. */
+export const saveFrame = (path: string, frame: number, format: "png" | "jpeg") =>
+  invoke<string>("save_frame", { path, frame, format });
 
 /** The files and action this window was opened for. The backend keeps one
  *  job per window, and it survives the dialogs navigating themselves to

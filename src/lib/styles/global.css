@@ -142,11 +142,58 @@ input:focus, select:focus, textarea:focus {
   border-color: var(--c-primary);
   box-shadow: var(--shadow-focus);
 }
-input[type="checkbox"], input[type="radio"] {
+input[type="radio"] {
   width: auto;
   min-height: 0;
   accent-color: var(--c-primary);
 }
+input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  border: 1.5px solid var(--c-text-4);
+  border-radius: var(--r-sm);
+  background: var(--c-surface) center / 11px no-repeat;
+  cursor: pointer;
+}
+input[type="checkbox"]:hover { border-color: var(--c-text-3); }
+input[type="checkbox"]:checked {
+  border-color: var(--c-primary);
+  background-color: var(--c-primary);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.25 5 8.75 9.5 3.75'/%3E%3C/svg%3E");
+}
+input[type="checkbox"]:focus-visible { box-shadow: var(--shadow-focus); }
+input[type="checkbox"]:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* WebKit (the Mac app) and Chromium (Windows) each dress these up in
+   their own way. Draw the parts that differ ourselves so a form looks the
+   same in both. */
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 28px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%236B6B6B' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.75 6 7.75 9 4.75'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+}
+input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="color"] {
+  -webkit-appearance: none;
+  appearance: none;
+  padding: 3px;
+}
+input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+input[type="color"]::-webkit-color-swatch { border: none; border-radius: 3px; }
 
 label {
   display: block;
@@ -192,6 +239,22 @@ label {
 }
 .badge.ok   { color: var(--c-success); background: #ECFDF5; border-color: #A7F3D0; }
 .badge.warn { color: var(--c-danger);  background: #FEF2F2; border-color: #FECACA; }
+
+/* ---- Format tag — the coloured GIF / MP4 / … chip on a preset row ----- */
+.fmt-tag {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--c-surface-3);
+  color: var(--c-text-2);
+  flex: 0 0 auto;
+}
+.fmt-tag.gif    { background: #FEF3C7; color: #92400E; }
+.fmt-tag.mp4    { background: var(--c-primary-tint); color: #0D47A1; }
+.fmt-tag.prores { background: #EDE9FE; color: #5B21B6; }
+.fmt-tag.image  { background: #DCFCE7; color: #166534; }
 
 /* ---- Status dot ------------------------------------------------------ */
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
