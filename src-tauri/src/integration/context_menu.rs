@@ -1,22 +1,51 @@
 //! Legacy ("Show more options") right-click submenu via the user-hive
 //! registry.
 //!
-//! Writes:
+//! Writes each of the two entries ("Offspring Presets", "Offspring
+//! Tools") twice, under the same verb name:
 //!
 //! ```text
-//! HKCU\Software\Classes\*\shell\Offspring
-//!   MUIVerb                = "Offspring"
+//! HKCU\Software\Classes\*\shell\OffspringTools                      one file
+//!   MUIVerb                = "Offspring Tools"
 //!   Icon                   = "<exe>,0"
-//!   MultiSelectModel       = "Player"
-//!   ExtendedSubCommandsKey = "Offspring.SubCommands"
+//!   MultiSelectModel       = "Single"
+//!   AppliesTo              = <not a document, archive, program, ...>
+//!   ExtendedSubCommandsKey = "Offspring.SubCommands.Tools"
 //!
-//! HKCU\Software\Classes\Offspring.SubCommands\shell\NN_<verb>
+//! HKCU\Software\Classes\AllFilesystemObjects\shell\OffspringTools   several files
+//!   (same, except)
+//!   MultiSelectModel       = "Player"
+//!   ExtendedSubCommandsKey = "Offspring.SubCommands.Tools.Several"
+//!
+//! HKCU\Software\Classes\<ExtendedSubCommandsKey>\shell\NN_<verb>
 //!   MUIVerb          = "<label>"
 //!   MultiSelectModel = "Player"
 //!   Icon             = "<icon>" (preset verbs only, if set)
+//!   AppliesTo        = <files the entry works on> (one-file flyouts only)
 //!   \command
 //!     (Default) = "\"<exe>\" <subcommand> [--id <preset.id>] \"%1\""
 //! ```
+//!
+//! ## Showing only what works on the clicked file
+//!
+//! Which entries work on what is decided in `menu_rules`, shared with the
+//! shell extension. A static registry verb can only express part of it.
+//! What Explorer does with these keys isn't documented in one place, so
+//! this is what building its real menu showed (Windows 11, 26300):
+//!
+//!   * `AppliesTo` is checked against the clicked file only, never the
+//!     rest of the selection. Keys under `SystemFileAssociations\.ext`
+//!     behave the same. Either way a mixed selection can't be recognised.
+//!   * One file and several can be told apart: when two association levels
+//!     hold a verb of the same name, the upper one (`*`) wins if it
+//!     applies, and `Single` doesn't apply to several files. That is why
+//!     Merge and Compare only exist in the second flyout, and why the two
+//!     verb names have to match.
+//!   * Inside a flyout `AppliesTo` works, but `MultiSelectModel` doesn't
+//!     hide anything.
+//!
+//! So the one-file flyouts are filtered exactly, and the ones for several
+//! files list everything, because the files we can't see might need it.
 //!
 //! Every action verb (presets, merge, compare, grayscale, overlay,
 //! custom) carries `MultiSelectModel=Player` so Explorer batches all
@@ -30,7 +59,8 @@
 //! it takes no file argument.
 //!
 //! HKCU means no elevation, per-user install. `*` matches every file
-//! type — same surface as the SendTo shortcuts this replaces.
+//! type; `AllFilesystemObjects` also matches folders, which its filter
+//! takes out again.
 //!
 //! This is NOT the Windows 11 modern (top-level) right-click menu. That
 //! requires a COM shell extension packaged in an MSIX, which is a
@@ -40,7 +70,10 @@ use anyhow::{Context, Result};
 use winreg::enums::*;
 use winreg::RegKey;
 
-use crate::presets::{Preset, Settings};
+use super::menu_rules::{
+    Entry, FileKind, Selection, IMAGE_EXTS, NON_MEDIA_EXTS, SEQUENCE_EXTS, VIDEO_EXTS,
+};
+use crate::presets::{Format, Preset, Settings};
 
 /// Two top-level verbs instead of one. The classic shell flyout cap
 /// is much tighter than the documented 16 — empirically around 9-10
@@ -91,11 +124,16 @@ const SUB_KEY_NAME_PRESETS: &str = "OffspringStudio.SubCommands.Presets";
 #[cfg(feature = "studio")]
 const SUB_KEY_NAME_TOOLS: &str = "OffspringStudio.SubCommands.Tools";
 
+/// Suffix of the flyouts used while several files are selected.
+const SEVERAL: &str = ".Several";
+
 /// Legacy keys from earlier versions when there was a single
 /// "Offspring" top-level. We delete these on every sync so users
 /// upgrading from the old layout don't end up with both menus
 /// stacked on top of each other.
+#[cfg(not(feature = "studio"))]
 const LEGACY_ROOT_VERB: &str = "Offspring";
+#[cfg(not(feature = "studio"))]
 const LEGACY_SUB_KEY_NAME: &str = "Offspring.SubCommands";
 
 fn current_exe_string() -> Result<String> {
@@ -149,6 +187,16 @@ pub fn publish_exe_path() -> Result<()> {
     Ok(())
 }
 
+/// One row of a flyout.
+struct Row {
+    key: String,
+    label: String,
+    icon: Option<String>,
+    /// Command line after the exe path.
+    args: String,
+    entry: Entry,
+}
+
 /// Write two top-level verbs ("Offspring Presets" + "Offspring Tools")
 /// each with their own ExtendedSubCommandsKey flyout. Each flyout
 /// stays well under the empirical ~10-item per-flyout cap that
@@ -158,147 +206,248 @@ pub fn sync(presets: &[Preset], settings: &Settings) -> Result<()> {
     // nuke the whole subtree and rebuild. These keys are entirely ours.
     let _ = cleanup();
 
-    let exe = current_exe_string()?;
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-
     publish_exe_path()?;
+    let (classes, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(CLASSES)
+        .context("opening the user's file associations")?;
+    write_menus(&classes, &current_exe_string()?, presets, settings)
+}
 
-    // Helper closure: write a leaf verb at <sub_root_path>\<key_name>.
-    // MultiSelectModel=Player tells Explorer to batch all selected
-    // files into one invocation; `%1` gets the right-clicked file and
-    // the shell appends the rest of the selection as additional argv
-    // entries — clap's `files: Vec<PathBuf>` captures them all.
-    let write_leaf = |sub_root_path: &str,
-                      key_name: &str,
-                      label: &str,
-                      icon: Option<&str>,
-                      command_tail: &str|
-     -> Result<()> {
-        let verb_path = format!(r"{sub_root_path}\{key_name}");
-        let (verb, _) = hkcu
-            .create_subkey(&verb_path)
-            .with_context(|| format!("creating {verb_path}"))?;
-        verb.set_value("MUIVerb", &label)?;
-        verb.set_value("MultiSelectModel", &"Player")?;
-        if let Some(icon) = icon {
-            verb.set_value("Icon", &icon)?;
-        }
-        let (cmd, _) = hkcu
-            .create_subkey(format!(r"{verb_path}\command"))
-            .context("creating command subkey")?;
-        cmd.set_value("", &format!("\"{exe}\" {command_tail} \"%1\""))?;
-        Ok(())
-    };
+const CLASSES: &str = r"Software\Classes";
 
-    // ---- Top-level "Offspring Presets" verb --------------------------
-    let presets_root_path = format!(r"Software\Classes\*\shell\{ROOT_VERB_PRESETS}");
-    let (presets_root, _) = hkcu
-        .create_subkey(&presets_root_path)
-        .with_context(|| format!("creating {presets_root_path}"))?;
-    presets_root.set_value("MUIVerb", &format!("{BRAND} Presets"))?;
-    presets_root.set_value("Icon", &format!("{exe},0"))?;
-    presets_root.set_value("MultiSelectModel", &"Player")?;
-    presets_root.set_value("ExtendedSubCommandsKey", &SUB_KEY_NAME_PRESETS)?;
-
-    let presets_sub_path = format!(r"Software\Classes\{SUB_KEY_NAME_PRESETS}\shell");
-    hkcu.create_subkey(&presets_sub_path)
-        .with_context(|| format!("creating {presets_sub_path}"))?;
-
+fn write_menus(classes: &RegKey, exe: &str, presets: &[Preset], settings: &Settings) -> Result<()> {
     // Preset verbs, zero-padded so Explorer's alphanumeric sort
     // preserves the user's preset order from the app.
-    for (idx, preset) in presets.iter().filter(|p| p.enabled).enumerate() {
-        let key_name = format!("{:02}_{}", idx + 1, sanitize_id(&preset.id));
-        let icon = preset
-            .icon
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.as_str());
-        let cmd_tail = format!("preset --id {}", preset.id);
-        write_leaf(&presets_sub_path, &key_name, &preset.name, icon, &cmd_tail)?;
-    }
-
+    let mut preset_rows: Vec<Row> = presets
+        .iter()
+        .filter(|p| p.enabled)
+        .enumerate()
+        .map(|(idx, preset)| Row {
+            key: format!("{:02}_{}", idx + 1, sanitize_id(&preset.id)),
+            label: preset.name.clone(),
+            icon: preset.icon.clone().filter(|s| !s.is_empty()),
+            args: format!("preset --id {} \"%1\"", preset.id),
+            entry: match preset.format {
+                Format::Gif | Format::Mp4 | Format::ProRes => Entry::Timeline,
+                Format::Image => Entry::Stills,
+            },
+        })
+        .collect();
     // Trailing "Custom..." inside the Presets flyout. 99_ keeps it at
     // the bottom even with many user presets.
-    write_leaf(&presets_sub_path, "99_custom", "Custom...", None, "custom")?;
-
-    // ---- Top-level "Offspring Tools" verb ----------------------------
-    let tools_root_path = format!(r"Software\Classes\*\shell\{ROOT_VERB_TOOLS}");
-    let (tools_root, _) = hkcu
-        .create_subkey(&tools_root_path)
-        .with_context(|| format!("creating {tools_root_path}"))?;
-    tools_root.set_value("MUIVerb", &format!("{BRAND} Tools"))?;
-    tools_root.set_value("Icon", &format!("{exe},0"))?;
-    tools_root.set_value("MultiSelectModel", &"Player")?;
-    tools_root.set_value("ExtendedSubCommandsKey", &SUB_KEY_NAME_TOOLS)?;
-
-    let tools_sub_path = format!(r"Software\Classes\{SUB_KEY_NAME_TOOLS}\shell");
-    hkcu.create_subkey(&tools_sub_path)
-        .with_context(|| format!("creating {tools_sub_path}"))?;
+    preset_rows.push(Row {
+        key: "99_custom".into(),
+        label: "Custom...".into(),
+        icon: None,
+        args: "custom \"%1\"".into(),
+        entry: Entry::Any,
+    });
 
     // Tool entries. Order here = order in the flyout. The boolean is
     // the per-tool enabled flag; disabled tools are skipped (not
     // hidden via ECS_HIDDEN — that's a modern-menu concept; classic
     // menu just doesn't write them).
-    let tool_entries: [(bool, &str, &str); 8] = [
-        (settings.tools.grayscale.enabled,    "Greyscale",    "grayscale"),
-        (settings.tools.overlay.enabled,      "Overlay",      "overlay"),
-        (settings.tools.merge.enabled,        "Merge",        "merge"),
-        (settings.tools.compare.enabled,      "Compare",      "compare"),
-        (settings.tools.trim.enabled,         "Trim...",      "trim"),
-        (settings.tools.invert.enabled,       "Invert",       "invert"),
-        (settings.tools.make_square.enabled,  "Make Square",  "make-square"),
-        (settings.tools.modify.enabled,       "Modify...",    "modify"),
-    ];
-    let mut tool_idx = 0;
-    for (enabled, label, cmd_tail) in tool_entries.iter() {
-        if !enabled {
-            continue;
-        }
-        tool_idx += 1;
-        let key_name = format!("{:02}_{}", tool_idx, sanitize_id(cmd_tail));
-        write_leaf(&tools_sub_path, &key_name, label, None, cmd_tail)?;
-    }
-
+    let tools = &settings.tools;
+    let mut tool_rows: Vec<Row> = [
+        (tools.grayscale.enabled,   "Greyscale",   "grayscale",   Entry::Any),
+        (tools.overlay.enabled,     "Overlay",     "overlay",     Entry::Any),
+        (tools.merge.enabled,       "Merge",       "merge",       Entry::Merge),
+        (tools.compare.enabled,     "Compare",     "compare",     Entry::Compare),
+        (tools.trim.enabled,        "Trim...",     "trim",        Entry::Trim),
+        (tools.invert.enabled,      "Invert",      "invert",      Entry::Stills),
+        (tools.make_square.enabled, "Make Square", "make-square", Entry::Stills),
+        (tools.modify.enabled,      "Modify...",   "modify",      Entry::Any),
+    ]
+    .into_iter()
+    .filter(|(enabled, ..)| *enabled)
+    .enumerate()
+    .map(|(idx, (_, label, verb, entry))| Row {
+        key: format!("{:02}_{}", idx + 1, sanitize_id(verb)),
+        label: label.into(),
+        icon: None,
+        args: format!("{verb} \"%1\""),
+        entry,
+    })
+    .collect();
     // "Offspring settings" anchored at the end of the Tools flyout.
     // `zz_` sorts after `01_..09_` numeric keys. No `%1` arg because
     // the Settings command opens the main UI regardless of selection.
-    let settings_path = format!(r"{tools_sub_path}\zz_settings");
-    let (settings_key, _) = hkcu
-        .create_subkey(&settings_path)
-        .with_context(|| format!("creating {settings_path}"))?;
-    settings_key.set_value("MUIVerb", &format!("{BRAND} settings"))?;
-    let (settings_cmd, _) = hkcu
-        .create_subkey(format!(r"{settings_path}\command"))
-        .context("creating settings command subkey")?;
-    settings_cmd.set_value("", &format!("\"{exe}\" settings"))?;
+    tool_rows.push(Row {
+        key: "zz_settings".into(),
+        label: format!("{BRAND} settings"),
+        icon: None,
+        args: "settings".into(),
+        entry: Entry::Any,
+    });
 
+    let sequence = &tools.sequence;
+    let digits = sequence.enabled.then_some(sequence.min_digits);
+    for (verb, label, sub_key, rows) in [
+        (ROOT_VERB_PRESETS, "Presets", SUB_KEY_NAME_PRESETS, &preset_rows),
+        (ROOT_VERB_TOOLS, "Tools", SUB_KEY_NAME_TOOLS, &tool_rows),
+    ] {
+        for several in [false, true] {
+            let level = if several { "AllFilesystemObjects" } else { "*" };
+            let sub_key = format!("{sub_key}{}", if several { SEVERAL } else { "" });
+
+            let path = format!(r"{level}\shell\{verb}");
+            let (root, _) = classes
+                .create_subkey(&path)
+                .with_context(|| format!("creating {path}"))?;
+            root.set_value("MUIVerb", &format!("{BRAND} {label}"))?;
+            root.set_value("Icon", &format!("{exe},0"))?;
+            root.set_value("MultiSelectModel", &if several { "Player" } else { "Single" })?;
+            root.set_value("AppliesTo", &media_filter())?;
+            root.set_value("ExtendedSubCommandsKey", &sub_key)?;
+
+            // An unrecognised file is allowed everything its number
+            // permits, which here leaves out Merge and Compare for one.
+            let unknown: Selection = vec![FileKind::Unknown; 1 + several as usize]
+                .into_iter()
+                .collect();
+            for row in rows.iter().filter(|r| unknown.allows(r.entry)) {
+                let filter = if several { None } else { one_file_filter(row.entry, digits) };
+                write_row(classes, &sub_key, row, filter, exe)?;
+            }
+        }
+    }
     Ok(())
 }
 
+/// Write a leaf verb into a flyout. MultiSelectModel=Player tells
+/// Explorer to batch all selected files into one invocation; `%1` gets
+/// the right-clicked file and the shell appends the rest of the selection
+/// as additional argv entries — clap's `files: Vec<PathBuf>` captures
+/// them all.
+fn write_row(
+    classes: &RegKey,
+    sub_key: &str,
+    row: &Row,
+    filter: Option<String>,
+    exe: &str,
+) -> Result<()> {
+    let path = format!(r"{sub_key}\shell\{}", row.key);
+    let (verb, _) = classes
+        .create_subkey(&path)
+        .with_context(|| format!("creating {path}"))?;
+    verb.set_value("MUIVerb", &row.label)?;
+    if row.args.contains("%1") {
+        verb.set_value("MultiSelectModel", &"Player")?;
+    }
+    if let Some(icon) = &row.icon {
+        verb.set_value("Icon", icon)?;
+    }
+    if let Some(filter) = filter {
+        verb.set_value("AppliesTo", &filter)?;
+    }
+    let (cmd, _) = verb
+        .create_subkey("command")
+        .context("creating command subkey")?;
+    cmd.set_value("", &format!("\"{exe}\" {}", row.args))?;
+    Ok(())
+}
+
+/// `AppliesTo` for the top-level entries: anything but files known to be
+/// no use to us, and folders.
+fn media_filter() -> String {
+    format!(
+        r#"NOT {} AND System.ItemType:<>"Directory""#,
+        extension_is(NON_MEDIA_EXTS)
+    )
+}
+
+/// `AppliesTo` for a row shown on a single file, or `None` if it works on
+/// everything the top-level entry is shown for.
+fn one_file_filter(entry: Entry, sequence_digits: Option<u32>) -> Option<String> {
+    let works_on = |kind| Selection::from_iter([kind]).allows(entry);
+    let mut conditions = Vec::new();
+    if !works_on(FileKind::Video) {
+        conditions.push(format!("NOT {}", extension_is(VIDEO_EXTS)));
+    }
+    if !works_on(FileKind::Still) {
+        let not_an_image = format!("NOT {}", extension_is(IMAGE_EXTS));
+        conditions.push(match sequence_digits {
+            Some(digits) if works_on(FileKind::Frame) => {
+                format!("(({not_an_image}) OR ({}))", is_frame(digits))
+            }
+            _ => not_an_image,
+        });
+    }
+    (!conditions.is_empty()).then(|| conditions.join(" AND "))
+}
+
+fn extension_is(exts: &[&str]) -> String {
+    any(exts.iter().map(|e| format!("System.FileExtension:=.{e}")))
+}
+
+/// The filter version of [`FileKind::Frame`]: an image whose name ends in
+/// `digits` digits, tested one position at a time because wildcards have
+/// no character classes.
+///
+/// `.????` stands for the extension. A `?` at the very end of a pattern
+/// also matches nothing, so this covers extensions of three and four
+/// letters. That same quirk is why the name can't be tested without its
+/// extension: `*1?` matches `r1`, and every count comes out one too high.
+fn is_frame(digits: u32) -> String {
+    let digit_at = |from_end: usize| {
+        let gap = "?".repeat(from_end);
+        any((0..10).map(|d| format!(r#"System.FileName:~"*{d}{gap}.????""#)))
+    };
+    std::iter::once(extension_is(SEQUENCE_EXTS))
+        .chain((0..digits.max(1) as usize).map(digit_at))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+fn any(conditions: impl Iterator<Item = String>) -> String {
+    format!("({})", conditions.collect::<Vec<_>>().join(" OR "))
+}
+
 /// Remove our entire registry subtree from both the current layout
-/// (two top-level entries) and any earlier layout we might be
-/// upgrading from (single "Offspring" entry, single sub-flyout, etc).
+/// (two entries, each for one file and for several) and any earlier
+/// layout we might be upgrading from (single "Offspring" entry, single
+/// sub-flyout, etc).
 /// Safe to call when nothing is installed — missing keys are ignored.
 /// Does NOT remove `HKCU\Software\Offspring` (the shared ExePath key
 /// read by the shell-ext DLL) because the MSIX integration may still
 /// need it; `integration::cleanup_all` is what fully removes it at
 /// uninstall time.
 pub fn cleanup() -> Result<()> {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    // Current layout
-    let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\*\shell\{ROOT_VERB_PRESETS}"));
-    let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\*\shell\{ROOT_VERB_TOOLS}"));
-    let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{SUB_KEY_NAME_PRESETS}"));
-    let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{SUB_KEY_NAME_TOOLS}"));
-    // Legacy single-top-level layout (everything under one Offspring entry)
-    let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\*\shell\{LEGACY_ROOT_VERB}"));
-    let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{LEGACY_SUB_KEY_NAME}"));
-    // Older sub-flyout key from the b0004/b0005 attempt
-    let _ = hkcu.delete_subkey_all(r"Software\Classes\Offspring.SubCommands.Tools");
-    // Even older top-level multi-file verbs (0.3.27)
-    let _ = hkcu.delete_subkey_all(r"Software\Classes\*\shell\OffspringMerge");
-    let _ = hkcu.delete_subkey_all(r"Software\Classes\*\shell\OffspringCompare");
+    if let Ok(classes) =
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(CLASSES, KEY_ALL_ACCESS)
+    {
+        remove_menus(&classes);
+    }
     Ok(())
+}
+
+fn remove_menus(classes: &RegKey) {
+    let remove = |path: String| {
+        let _ = classes.delete_subkey_all(path);
+    };
+    // Current layout. The one before it used the same keys, minus those
+    // for several files.
+    for verb in [ROOT_VERB_PRESETS, ROOT_VERB_TOOLS] {
+        remove(format!(r"*\shell\{verb}"));
+        remove(format!(r"AllFilesystemObjects\shell\{verb}"));
+    }
+    for sub_key in [SUB_KEY_NAME_PRESETS, SUB_KEY_NAME_TOOLS] {
+        remove(sub_key.to_string());
+        remove(format!("{sub_key}{SEVERAL}"));
+    }
+    // Layouts from before the Studio build existed. Standard only: these
+    // used to be removed by both, and since `Offspring.SubCommands.Tools`
+    // is a key Standard still uses, every Studio sync emptied the Tools
+    // flyout of a Standard install next to it.
+    #[cfg(not(feature = "studio"))]
+    {
+        // Single top-level layout (everything under one Offspring entry)
+        remove(format!(r"*\shell\{LEGACY_ROOT_VERB}"));
+        remove(LEGACY_SUB_KEY_NAME.to_string());
+        // Even older top-level multi-file verbs (0.3.27)
+        remove(r"*\shell\OffspringMerge".to_string());
+        remove(r"*\shell\OffspringCompare".to_string());
+    }
 }
 
 /// Registry key names can't contain `\`, so scrub anything dangerous from
@@ -308,4 +457,161 @@ fn sanitize_id(id: &str) -> String {
     id.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for `HKCU\Software\Classes`, so that tests never touch
+    /// the menu of whoever runs them.
+    struct Classes(RegKey, String);
+
+    impl Classes {
+        fn new(test: &str) -> Self {
+            let path = format!(r"Software\Offspring-test-{test}-{}", std::process::id());
+            let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(&path).unwrap();
+            Self(key, path)
+        }
+
+        fn value(&self, path: &str, name: &str) -> Option<String> {
+            self.0.open_subkey(path).ok()?.get_value(name).ok()
+        }
+
+        fn rows(&self, sub_key: &str) -> Vec<String> {
+            let shell = self.0.open_subkey(format!(r"{sub_key}\shell")).unwrap();
+            shell.enum_keys().map(Result::unwrap).collect()
+        }
+    }
+
+    impl Drop for Classes {
+        fn drop(&mut self) {
+            let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.1);
+        }
+    }
+
+    fn written(test: &str) -> Classes {
+        let classes = Classes::new(test);
+        let presets = crate::defaults::default_presets();
+        write_menus(&classes.0, r"C:\o\offspring.exe", &presets, &Settings::default()).unwrap();
+        classes
+    }
+
+    #[test]
+    fn one_file_and_several_get_their_own_flyouts() {
+        let c = written("layout");
+        for (verb, sub_key) in [
+            (ROOT_VERB_PRESETS, SUB_KEY_NAME_PRESETS),
+            (ROOT_VERB_TOOLS, SUB_KEY_NAME_TOOLS),
+        ] {
+            let one = format!(r"*\shell\{verb}");
+            let several = format!(r"AllFilesystemObjects\shell\{verb}");
+            assert_eq!(c.value(&one, "MultiSelectModel").unwrap(), "Single");
+            assert_eq!(c.value(&several, "MultiSelectModel").unwrap(), "Player");
+            assert_eq!(c.value(&one, "ExtendedSubCommandsKey").unwrap(), sub_key);
+            assert_eq!(
+                c.value(&several, "ExtendedSubCommandsKey").unwrap(),
+                format!("{sub_key}{SEVERAL}")
+            );
+            assert!(c.value(&one, "AppliesTo").unwrap().contains(":=.docx"));
+        }
+
+        // Same rows in the same order, except the two that need a second
+        // file.
+        assert_eq!(c.rows(SUB_KEY_NAME_PRESETS), c.rows(&format!("{SUB_KEY_NAME_PRESETS}{SEVERAL}")));
+        let mut tools = c.rows(&format!("{SUB_KEY_NAME_TOOLS}{SEVERAL}"));
+        assert!(tools.iter().any(|t| t.ends_with("_merge")));
+        tools.retain(|t| !t.ends_with("_merge") && !t.ends_with("_compare"));
+        assert_eq!(c.rows(SUB_KEY_NAME_TOOLS), tools);
+    }
+
+    #[test]
+    fn rows_run_the_same_commands_as_ever() {
+        let c = written("commands");
+        let command = |key: &str| {
+            c.value(&format!(r"{SUB_KEY_NAME_TOOLS}\shell\{key}\command"), "").unwrap()
+        };
+        assert_eq!(command("01_grayscale"), r#""C:\o\offspring.exe" grayscale "%1""#);
+        assert_eq!(command("zz_settings"), r#""C:\o\offspring.exe" settings"#);
+        let first = &c.rows(SUB_KEY_NAME_PRESETS)[0];
+        let command = c.value(&format!(r"{SUB_KEY_NAME_PRESETS}\shell\{first}\command"), "").unwrap();
+        assert_eq!(
+            command,
+            format!(r#""C:\o\offspring.exe" preset --id {} "%1""#, &first[3..])
+        );
+    }
+
+    #[test]
+    fn cleanup_leaves_nothing_behind() {
+        let c = written("cleanup");
+        for old in [
+            r"*\shell\Offspring\x",
+            r"Offspring.SubCommands\shell\01_x",
+            r"*\shell\OffspringMerge\command",
+            r"*\shell\OffspringCompare\command",
+        ] {
+            c.0.create_subkey(old).unwrap();
+        }
+        // Someone else's entry has to survive.
+        c.0.create_subkey(r"*\shell\Anchorpoint\command").unwrap();
+        remove_menus(&c.0);
+
+        let left = |path: &str| -> Vec<String> {
+            c.0.open_subkey(path).unwrap().enum_keys().map(Result::unwrap).collect()
+        };
+        // Studio must not touch the keys of a Standard install.
+        let studio = cfg!(feature = "studio");
+        assert_eq!(left("").len(), if studio { 3 } else { 2 }, "{:?}", left(""));
+        assert_eq!(left(r"*\shell").len(), if studio { 4 } else { 1 });
+        assert!(left(r"*\shell").contains(&"Anchorpoint".to_string()));
+        assert!(left(r"AllFilesystemObjects\shell").is_empty());
+    }
+
+    #[test]
+    fn studio_and_standard_keep_out_of_each_others_keys() {
+        let c = Classes::new("variants");
+        let others = if cfg!(feature = "studio") { "Offspring" } else { "OffspringStudio" };
+        for key in ["Presets", "Tools"] {
+            c.0.create_subkey(format!(r"*\shell\{others}{key}")).unwrap();
+            c.0.create_subkey(format!(r"{others}.SubCommands.{key}\shell")).unwrap();
+        }
+        remove_menus(&c.0);
+        assert_eq!(c.rows("*").len(), 2);
+        for key in ["Presets", "Tools"] {
+            assert!(c.0.open_subkey(format!("{others}.SubCommands.{key}")).is_ok(), "{key}");
+        }
+    }
+
+    #[test]
+    fn filters_follow_the_rules() {
+        let filter = |entry| one_file_filter(entry, Some(2));
+        assert_eq!(filter(Entry::Any), None);
+        let no_video = filter(Entry::Stills).unwrap();
+        assert!(no_video.starts_with("NOT (") && no_video.contains(":=.mp4") && !no_video.contains(":=.png"));
+        let no_still = filter(Entry::Trim).unwrap();
+        assert!(no_still.starts_with("NOT (") && no_still.contains(":=.png") && !no_still.contains("FileName"));
+
+        // Stills are let through again if they look like frames.
+        let timeline = filter(Entry::Timeline).unwrap();
+        assert!(timeline.contains(r#"System.FileName:~"*7.????""#));
+        assert!(timeline.contains(r#"System.FileName:~"*7?.????""#));
+        assert!(!timeline.contains(r#""*7??.????""#));
+        // With sequences off there are no frames to let through.
+        assert_eq!(one_file_filter(Entry::Timeline, None), Some(no_still));
+    }
+
+    /// The rules only hold as long as they describe what the encoder does.
+    #[test]
+    fn the_rules_know_the_same_image_types_as_the_encoder() {
+        let is_image = |ext: &str| {
+            crate::ffmpeg::is_image_path(std::path::Path::new(&format!("a.{ext}")))
+        };
+        for ext in IMAGE_EXTS {
+            assert!(is_image(ext), "{ext}");
+        }
+        for ext in VIDEO_EXTS.iter().chain(NON_MEDIA_EXTS) {
+            assert!(!is_image(ext), "{ext}");
+        }
+        assert_eq!(SEQUENCE_EXTS, crate::sequence::IMAGE_EXTS);
+    }
 }

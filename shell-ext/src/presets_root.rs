@@ -7,10 +7,9 @@
 //! perspective, the same depth that works reliably in `RootCommand`,
 //! so we stay clear of the depth-2 empty-flyout bug.
 //!
-//! Visibility is gated at the MSIX-package level: when the user is in
-//! unified mode this package isn't registered, so the entry doesn't
-//! exist at all. `GetState` therefore returns `ECS_ENABLED`
-//! unconditionally.
+//! The layout setting is applied at the MSIX-package level: when the user
+//! is in unified mode this package isn't registered, so the entry
+//! doesn't exist at all. `GetState` only looks at the selected files.
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -18,7 +17,9 @@ use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::*;
 
 use crate::child::ChildCommand;
+use crate::menu_rules::Entry;
 use crate::presets::{load_presets, read_exe_path};
+use crate::selection;
 use crate::sub_enum::SubEnum;
 use crate::util::cotaskmem_wstr;
 
@@ -61,8 +62,8 @@ impl IExplorerCommand_Impl for PresetsRootCommand_Impl {
         Ok(crate::PRESETS_ROOT_CLSID)
     }
 
-    fn GetState(&self, _items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        Ok(ECS_ENABLED.0 as u32)
+    fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
+        selection::state(items, Entry::Any)
     }
 
     fn Invoke(&self, _items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

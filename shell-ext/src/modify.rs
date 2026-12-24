@@ -1,8 +1,8 @@
 //! "Modify..." leaf entry inside the Offspring root flyout.
 //!
 //! Mirror of `TrimCommand` — opens the Crop mini dialog rather than
-//! kicking off an encode directly. Visible whenever ≥1 file is
-//! selected and the tool is enabled in settings; the dialog itself
+//! kicking off an encode directly. Visible whenever ≥1 image or
+//! video is selected and the tool is enabled in settings; the dialog itself
 //! shows the preview and gathers the crop rectangle from the user.
 
 use windows::core::*;
@@ -11,7 +11,9 @@ use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::*;
 
 use crate::launch;
-use crate::presets::{load_settings, read_exe_path};
+use crate::menu_rules::Entry;
+use crate::presets::read_exe_path;
+use crate::selection;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -43,18 +45,8 @@ impl IExplorerCommand_Impl for ModifyCommand_Impl {
         Ok(GUID::zeroed())
     }
 
-    /// See `grayscale.rs` for the `items: None` permissive handling —
-    /// nested sub-flyouts on Win11 don't always propagate selection.
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        let enabled = load_settings().tools.modify.enabled;
-        if !enabled {
-            return Ok(ECS_HIDDEN.0 as u32);
-        }
-        let count_ok = match items {
-            Some(arr) => unsafe { arr.GetCount().ok().unwrap_or(1) >= 1 },
-            None => true,
-        };
-        if count_ok { Ok(ECS_ENABLED.0 as u32) } else { Ok(ECS_HIDDEN.0 as u32) }
+        selection::tool_state(items, Entry::Any, |t| t.modify.enabled)
     }
 
     fn Invoke(&self, items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

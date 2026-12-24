@@ -8,11 +8,10 @@
 //! from this command's perspective, the same depth that works
 //! reliably in `RootCommand`.
 //!
-//! Visibility is gated at the MSIX-package level: when the user is in
-//! unified mode this package isn't registered, so the entry doesn't
-//! exist at all. `GetState` therefore returns `ECS_ENABLED`
-//! unconditionally; each leaf still does its own per-tool `enabled`
-//! check.
+//! The layout setting is applied at the MSIX-package level: when the user
+//! is in unified mode this package isn't registered, so the entry
+//! doesn't exist at all. `GetState` only looks at the selected files;
+//! each leaf also checks its own per-tool `enabled` flag.
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -24,9 +23,11 @@ use crate::grayscale::GrayscaleCommand;
 use crate::invert::InvertCommand;
 use crate::make_square::MakeSquareCommand;
 use crate::merge::MergeCommand;
+use crate::menu_rules::Entry;
 use crate::modify::ModifyCommand;
 use crate::overlay::OverlayCommand;
 use crate::presets::read_exe_path;
+use crate::selection;
 use crate::settings::SettingsCommand;
 use crate::sub_enum::SubEnum;
 use crate::trim::TrimCommand;
@@ -75,8 +76,8 @@ impl IExplorerCommand_Impl for ToolsRootCommand_Impl {
         Ok(crate::TOOLS_ROOT_CLSID)
     }
 
-    fn GetState(&self, _items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        Ok(ECS_ENABLED.0 as u32)
+    fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
+        selection::state(items, Entry::Any)
     }
 
     fn Invoke(&self, _items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

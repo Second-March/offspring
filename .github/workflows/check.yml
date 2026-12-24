@@ -122,7 +122,9 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --all-targets
 
-      - name: cargo check (shell-ext)
+      # Runs GetState against real shell item arrays; compiles everything
+      # `cargo check` used to.
+      - name: cargo test (shell-ext)
         if: matrix.shell_ext
         working-directory: shell-ext
-        run: cargo check --all-targets
+        run: cargo test

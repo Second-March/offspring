@@ -1,7 +1,7 @@
 //! "Overlay" leaf entry inside the Offspring root flyout.
 //!
 //! Off by default — shows when the Overlay tool is enabled and at least
-//! one file is selected. Multi-select just runs the overlay encode
+//! one image or video is selected. Multi-select just runs the overlay encode
 //! per-file.
 
 use windows::core::*;
@@ -10,7 +10,9 @@ use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::*;
 
 use crate::launch;
-use crate::presets::{load_settings, read_exe_path};
+use crate::menu_rules::Entry;
+use crate::presets::read_exe_path;
+use crate::selection;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -42,19 +44,8 @@ impl IExplorerCommand_Impl for OverlayCommand_Impl {
         Ok(GUID::zeroed())
     }
 
-    /// See `grayscale.rs` for why we treat `items: None` as permissive
-    /// rather than zero-count — it's the Win11 nested-sub-flyout quirk
-    /// where Explorer skips passing the array to leaf GetState calls.
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        let enabled = load_settings().tools.overlay.enabled;
-        if !enabled {
-            return Ok(ECS_HIDDEN.0 as u32);
-        }
-        let count_ok = match items {
-            Some(arr) => unsafe { arr.GetCount().ok().unwrap_or(1) >= 1 },
-            None => true,
-        };
-        if count_ok { Ok(ECS_ENABLED.0 as u32) } else { Ok(ECS_HIDDEN.0 as u32) }
+        selection::tool_state(items, Entry::Any, |t| t.overlay.enabled)
     }
 
     fn Invoke(&self, items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

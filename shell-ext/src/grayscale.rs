@@ -1,7 +1,7 @@
 //! "Greyscale" leaf entry inside the Offspring root flyout.
 //!
-//! Sibling of the Merge entry. Works on any count of selected files
-//! (≥1) and hides itself when the Greyscale tool is toggled off in
+//! Sibling of the Merge entry. Works on any count of selected images
+//! and videos (≥1) and hides itself when the Greyscale tool is toggled off in
 //! settings.
 //!
 //! Leaf command — clicking it spawns `offspring.exe grayscale <files>`
@@ -16,7 +16,9 @@ use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::*;
 
 use crate::launch;
-use crate::presets::{load_settings, read_exe_path};
+use crate::menu_rules::Entry;
+use crate::presets::read_exe_path;
+use crate::selection;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -48,28 +50,8 @@ impl IExplorerCommand_Impl for GrayscaleCommand_Impl {
         Ok(GUID::zeroed())
     }
 
-    /// Hide when the tool is disabled. Unlike Merge we show for any
-    /// selection count ≥1 because greyscaling a single file is a
-    /// perfectly reasonable operation.
-    ///
-    /// When `items` is `None` we treat that as "Explorer didn't tell us
-    /// the selection size" rather than "the selection is empty". Inside
-    /// a nested sub-flyout (Tools ▶ Greyscale) Win11 sometimes skips
-    /// passing the `IShellItemArray` down to leaf `GetState` calls; if
-    /// we treated that as a zero count the entire Tools flyout rendered
-    /// empty. Invoke still gets a real array, so the worst case here is
-    /// the entry being clickable on a literal empty selection, which
-    /// the `*` ItemType filter already prevents.
     fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        let enabled = load_settings().tools.grayscale.enabled;
-        if !enabled {
-            return Ok(ECS_HIDDEN.0 as u32);
-        }
-        let count_ok = match items {
-            Some(arr) => unsafe { arr.GetCount().ok().unwrap_or(1) >= 1 },
-            None => true,
-        };
-        if count_ok { Ok(ECS_ENABLED.0 as u32) } else { Ok(ECS_HIDDEN.0 as u32) }
+        selection::tool_state(items, Entry::Any, |t| t.grayscale.enabled)
     }
 
     fn Invoke(&self, items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {

@@ -16,9 +16,11 @@ use crate::grayscale::GrayscaleCommand;
 use crate::invert::InvertCommand;
 use crate::make_square::MakeSquareCommand;
 use crate::merge::MergeCommand;
+use crate::menu_rules::Entry;
 use crate::modify::ModifyCommand;
 use crate::overlay::OverlayCommand;
 use crate::presets::{load_presets, read_exe_path};
+use crate::selection;
 use crate::settings::SettingsCommand;
 use crate::sub_enum::SubEnum;
 use crate::trim::TrimCommand;
@@ -81,11 +83,10 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
         Ok(crate::ROOT_CLSID)
     }
 
-    /// Always show the single Offspring entry — the split-layout
-    /// setting reshapes the flyout contents (see `build_children`),
-    /// not the entry itself.
-    fn GetState(&self, _items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        Ok(ECS_ENABLED.0 as u32)
+    /// Shown on anything a tool or preset could work on, whichever menu
+    /// layout is set: that is decided by which package is registered.
+    fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
+        selection::state(items, Entry::Any)
     }
 
     fn Invoke(

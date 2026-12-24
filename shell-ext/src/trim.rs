@@ -9,7 +9,8 @@
 //! Hides itself when the Trim tool is toggled off in settings. Unlike
 //! Merge/Compare, Trim works on a single file too — a 1-file
 //! selection is the most common use-case for trimming a tail off a
-//! GIF — so we don't gate visibility on file count.
+//! GIF — so we don't gate visibility on file count, only on there being
+//! something other than a still to trim.
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -17,7 +18,9 @@ use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::*;
 
 use crate::launch;
-use crate::presets::{load_settings, read_exe_path};
+use crate::menu_rules::Entry;
+use crate::presets::read_exe_path;
+use crate::selection;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -49,13 +52,8 @@ impl IExplorerCommand_Impl for TrimCommand_Impl {
         Ok(GUID::zeroed())
     }
 
-    fn GetState(&self, _items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
-        let enabled = load_settings().tools.trim.enabled;
-        if enabled {
-            Ok(ECS_ENABLED.0 as u32)
-        } else {
-            Ok(ECS_HIDDEN.0 as u32)
-        }
+    fn GetState(&self, items: Option<&IShellItemArray>, _okaysub: BOOL) -> Result<u32> {
+        selection::tool_state(items, Entry::Trim, |t| t.trim.enabled)
     }
 
     fn Invoke(&self, items: Option<&IShellItemArray>, _bind: Option<&IBindCtx>) -> Result<()> {
