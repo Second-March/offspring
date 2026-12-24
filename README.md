@@ -21,8 +21,10 @@ tools: trim, merge, compare, overlay, greyscale, invert, make-square,
 image-sequence handling, and a full Modify dialog with a scrubbable
 preview.
 
-Free, MIT-licensed, Windows 11 + macOS. No account, no telemetry — the
-app makes **zero outbound requests on its own**.
+Free, MIT-licensed, Windows 11 + macOS. No account, no telemetry.
+The one thing Offspring does online by itself is ask GitHub for its latest
+version number, at most once a week and only while converting something.
+You can switch that off in Settings, and Offspring Studio never does it.
 
 Screenshots, the full tool list, install steps, and the FAQ all live on
 **[the website](https://offspring.secondmarch.xyz)**.
@@ -30,7 +32,7 @@ Screenshots, the full tool list, install steps, and the FAQ all live on
 ## Docs
 
 - [Security policy](.github/SECURITY.md) — signing, update integrity,
-  and the no-automatic-outbound promise
+  and every network connection the app makes
 - [Threat model](docs/THREAT_MODEL.md)
 - [Releasing](docs/RELEASING.md) — how releases are built and signed
 - [Attributions](docs/NOTICE.md) — third-party notices

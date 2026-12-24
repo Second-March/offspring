@@ -118,6 +118,8 @@ pub fn get_settings() -> Result<Settings, String> {
 #[tauri::command]
 pub fn save_settings(settings: Settings) -> Result<(), String> {
     presets::save_settings(&settings).map_err(|e| e.to_string())?;
+    #[cfg(not(feature = "studio"))]
+    crate::update_notice::tidy(&settings);
     // Toggling sendto / modern-menu should take effect immediately rather
     // than at next first-run, so re-sync integrations against the new
     // settings now.
@@ -586,6 +588,8 @@ impl Report {
 fn spawn_job(window: &WebviewWindow, body: impl FnOnce(&Report) -> usize + Send + 'static) {
     let report = Report::new(window);
     let job = jobs::register(&report.window);
+    #[cfg(not(feature = "studio"))]
+    crate::update_notice::check_if_due(&report.app);
     std::thread::spawn(move || {
         let total = job.run(|| body(&report));
         report.emit("encode-finished", total);

@@ -22,6 +22,7 @@ use crate::presets::{load_presets, read_exe_path};
 use crate::selection;
 use crate::settings::SettingsCommand;
 use crate::sub_enum::SubEnum;
+use crate::update::UpdateCommand;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -56,6 +57,7 @@ impl RootCommand {
         out.push(MakeSquareCommand::new().into());
         out.push(ModifyCommand::new().into());
         out.push(SettingsCommand::new().into());
+        out.extend(UpdateCommand::if_any());
         out
     }
 }

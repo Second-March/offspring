@@ -14,6 +14,7 @@
   let presets = $state<Preset[]>([]);
   let toolSettings = $state<ToolsSettings | undefined>();
   let digits = $state(4);
+  let update = $state<string | null>(null);
   let loading = $state(true);
   let busy = $state(false);
   let err = $state<string | null>(null);
@@ -59,11 +60,13 @@
 
   onMount(async () => {
     try {
-      const [job, all, settings] = await Promise.all([
+      const [job, all, settings, notice] = await Promise.all([
         api.getPendingJob(),
         api.listPresets(),
         api.getSettings(),
+        api.getUpdateNotice(),
       ]);
+      update = notice?.latest ?? null;
       files = job.files;
       toolSettings = settings.tools;
       digits = settings.tools?.sequence.min_digits ?? 4;
@@ -139,6 +142,12 @@
         {:else}
           <p class="tiny empty">No tool fits {files.length === 1 ? "this file" : "these files"}.</p>
         {/each}
+        {#if update}
+          <button class="item update" disabled={busy} onclick={() => run(() => api.openMainWindow())}>
+            <Neaticon name="arrows-rotate-2" />
+            <span class="label">Update available ({update})</span>
+          </button>
+        {/if}
         <button class="item settings" disabled={busy} onclick={() => run(() => api.openMainWindow())}>
           <Neaticon name="gear-setting" />
           <span class="label">Offspring settings</span>
@@ -182,5 +191,7 @@
   .item:active { transform: none; }
   .label { flex: 1; min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .settings { margin-top: auto; color: var(--c-text-3); }
+  .update { margin-top: auto; color: var(--c-primary); }
+  .update + .settings { margin-top: 0; }
   .empty { padding: 4px 10px; }
 </style>

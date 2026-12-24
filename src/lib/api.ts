@@ -229,11 +229,23 @@ export function onFinished(fn: (total: number) => void): Promise<UnlistenFn> {
  * Never throws — network errors collapse to `update_available: false`. */
 export const checkForUpdates = () => invoke<UpdateInfo>("check_for_updates");
 
+/** The update the weekly check already found, if there is one. Reads a local
+ *  file, never the network. Studio doesn't have it, hence the catch. */
+export const getUpdateNotice = () =>
+  invoke<UpdateInfo | null>("get_update_notice").catch(() => null);
+
+/** The weekly check, running beside a conversion, found or withdrew one. */
+export const onUpdateNotice = (fn: (info: UpdateInfo | null) => void): Promise<UnlistenFn> =>
+  listen<UpdateInfo | null>("update-notice", (e) => fn(e.payload));
+
+/** "Update available" was picked from the right-click menu while the main
+ *  window was already open. */
+export const onShowUpdate = (fn: () => void): Promise<UnlistenFn> =>
+  listen("show-update", () => fn());
+
 /** Return the installed Offspring version (`CARGO_PKG_VERSION`) WITHOUT
  *  making any network call. The Settings page uses this to fill the
- *  "Current version: …" line on launch — we deliberately don't auto-
- *  hit GitHub anymore, so the UI needs a local way to learn its own
- *  version. */
+ *  "Current version: …" line on launch. */
 export const getAppVersion = () => invoke<string>("get_app_version");
 
 /** Kick off a background download of the installer for `version` from

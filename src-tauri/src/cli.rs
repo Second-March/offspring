@@ -87,6 +87,9 @@ pub enum Command {
     /// "Offspring settings" entry in the right-click menu so users can
     /// reach the UI without launching the app from Start.
     Settings,
+    /// Open the main window on a new version. Wired to the "Update
+    /// available" entry, which is only there when one was found.
+    Update,
     /// First-run: seed default presets + populate SendTo folder
     FirstRun,
     /// Remove all SendTo shortcuts created by this app

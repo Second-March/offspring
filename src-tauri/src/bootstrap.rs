@@ -6,8 +6,8 @@
 //!
 //! Sole path for the FFmpeg fetch — the installer used to do this via a
 //! `download_ffmpeg.ps1` script at install time, but that was removed in
-//! 0.4.4 to keep all outbound network calls explicitly user-initiated
-//! (per the SECURITY.md "no automatic outbound" promise) and to drop one
+//! 0.4.4 so that nothing is downloaded without a click (SECURITY.md lists
+//! every connection the app makes) and to drop one
 //! more PowerShell-script-drop signature from sandbox scanners.
 
 // HTTP path is the entire module; only the studio stub at the bottom

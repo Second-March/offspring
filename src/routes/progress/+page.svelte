@@ -120,9 +120,13 @@
     }, STALL_CLOSE_MS);
   }
 
+  // Only words: this window is gone in a moment. The menu has the link.
+  let updateOut = $state(false);
+
   function finish(total: number) {
     if (finished) return;
     finished = true;
+    void api.getUpdateNotice().then((info) => { updateOut = !!info; });
     totalDone = total;
     if (stallTimer) {
       clearTimeout(stallTimer);
@@ -400,6 +404,7 @@
             Done
           {/if}
         </span>
+        {#if updateOut && !needsReading}<span class="sub">Update available</span>{/if}
         <button class="x" onclick={close} aria-label="Close" title="Close"><Neaticon name="x" /></button>
       </div>
       {#if dl.done}

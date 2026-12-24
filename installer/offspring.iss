@@ -165,7 +165,7 @@ Filename: "{tmp}\MicrosoftEdgeWebView2Setup.exe"; \
 ; a "Download FFmpeg" button in Settings on first launch when it
 ; detects FFmpeg is missing, so the user opts in to that network call
 ; rather than having it happen silently during install. Aligns with
-; the "no automatic outbound" promise in SECURITY.md and removes one
+; the rule that nothing is downloaded without a click and removes one
 ; PowerShell-script-drop signature from sandbox scanners.
 
 ; Seed default presets + register the right-click menus. Also removes what

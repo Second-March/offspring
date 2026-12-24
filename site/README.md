@@ -67,8 +67,8 @@ im.resize((640,round(im.height*640/im.width)),Image.LANCZOS).save('shots/main.we
 
 ## Analytics
 
-The page (and only the page — the app still makes zero outbound
-requests on its own) reports pageviews, pageleaves and download-button
+The page (and only the page — the app sends nothing about its
+users) reports pageviews, pageleaves and download-button
 clicks to the shared Second March PostHog project on EU cloud
 (`eu.i.posthog.com`), the same setup as toqe.pro's landing. The sites
 share one project and are separated by `$host`. It's cookieless
@@ -84,7 +84,7 @@ copies and forks send nothing. Download CTAs are tagged with
 
 Every claim on the page traces to something real in this repo — the
 tool list to `context_menu.rs`, the FFmpeg download and SHA-256 check
-to `bootstrap.rs`, the "zero outbound requests on its own" line to
+to `bootstrap.rs`, the weekly version check and what else goes online to
 [SECURITY.md](../.github/SECURITY.md), the macOS Services steps to the
 `NSServices` entry in `src-tauri/Info.plist`. The version in the hero's
 fine print (`v0.5.1`) is the one place that needs a manual bump at

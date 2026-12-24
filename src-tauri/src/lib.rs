@@ -24,6 +24,8 @@ mod presets;
 mod sequence;
 #[cfg(windows)]
 mod single_instance;
+#[cfg(not(feature = "studio"))]
+mod update_notice;
 mod updates;
 
 use clap::Parser;
@@ -89,6 +91,11 @@ pub fn run() {
                 }
             };
             let _ = presets::save_presets(&ps);
+            // The installer runs this, so the update may just have happened.
+            #[cfg(not(feature = "studio"))]
+            if let Ok(settings) = presets::load_settings() {
+                update_notice::tidy(&settings);
+            }
             sync_menus(&ps);
             #[cfg(windows)]
             let _ = integration::modern_menu::forget_old_certificates();
@@ -234,6 +241,8 @@ pub fn run() {
             commands::get_pending_job,
             commands::prepare_custom_encode,
             updates::check_for_updates,
+            #[cfg(not(feature = "studio"))]
+            update_notice::get_update_notice,
             updates::get_app_version,
             updates::download_update,
             updates::install_update,
@@ -436,6 +445,14 @@ fn merge_pending(handle: &tauri::AppHandle, cmd: Option<Command>) {
         // FirstRun / Cleanup are the headless fast-paths handled in
         // `run()` and never reach here. A plain launch and "Offspring
         // settings" both want the main window.
+        Some(Command::Update) => {
+            dlog!("merge_pending: update requested");
+            state.request_main_window();
+            // For a main window that is already open and had it dismissed. A
+            // new one shows it anyway.
+            let _ = tauri::Emitter::emit(handle, "show-update", ());
+            return;
+        }
         Some(Command::Settings | Command::FirstRun | Command::Cleanup) | None => {
             dlog!("merge_pending: main window requested");
             state.request_main_window();

@@ -447,6 +447,22 @@
       {#if updateCheck.manualResult}
         <p class="tiny muted card-gap-sm">{updateCheck.manualResult}</p>
       {/if}
+      <label class="inline auto-check">
+        <input
+          type="checkbox"
+          checked={settings.check_updates ?? true}
+          onchange={(e) => {
+            settings.check_updates = e.currentTarget.checked;
+            void onSaveSettings();
+          }}
+        />
+        <span>Look for a new version once a week</span>
+      </label>
+      <p class="muted tiny">
+        Asks GitHub for the latest version number while a conversion is running,
+        and tells you in the {isMac ? "Services window" : "right-click menu"} if there is
+        a newer one. Nothing is downloaded until you click.
+      </p>
       {#if update?.update_available && update.release_notes}
         <!-- Release notes from the latest GitHub release body — rendered
              as plain text with preserved newlines (no markdown library;
@@ -549,6 +565,7 @@
     margin: 0;
     cursor: pointer;
   }
+  label.inline.auto-check { margin: 12px 0 4px; }
   label.inline input[type="checkbox"] {
     margin-top: 2px;
     flex-shrink: 0;

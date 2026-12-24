@@ -148,13 +148,9 @@
       }
     });
 
-    // No automatic update check at launch — we explicitly do NOT touch
-    // the network without user action. The Settings → "Check for
-    // updates" button is the only path that pings GitHub. We still
-    // populate `currentVersion` (purely local — reads CARGO_PKG_VERSION
-    // from Rust) so the Settings page can display "Current version: X"
-    // without forcing a request. Network failures here would just
-    // leave the field blank, which is fine.
+    // Opening the app never touches the network. GitHub is only asked by
+    // the Settings button, and once a week while a conversion runs
+    // (update_notice.rs). What that found is shown here from its file.
     api.getAppVersion().then((v) => { currentVersion = v; }).catch(() => {});
     // Warm-start the banner from sessionStorage so cross-route nav
     // (e.g. progress → main) doesn't re-show a dismissed banner — but
@@ -170,6 +166,17 @@
         }
       }
     } catch {}
+    // Whatever the weekly check knows, unless dismissed in this window.
+    const notice = await api.getUpdateNotice();
+    if (notice) showNotice(notice);
+    await api.onUpdateNotice((info) => {
+      if (info) showNotice(info);
+    });
+    await api.onShowUpdate(async () => {
+      sessionStorage.removeItem(UPDATE_DISMISS_KEY);
+      const info = await api.getUpdateNotice();
+      if (info) showNotice(info);
+    });
 
     // Subscribe to update download events before kicking off the check so
     // we never miss a "done" emitted from an auto-started download.
@@ -218,10 +225,14 @@
     });
   }
 
-  /// Manual update check. Only the Settings "Check for updates" button
-  /// calls this — we deliberately do NOT trigger it automatically at
-  /// app launch or on any background timer. Hitting GitHub is always
-  /// an explicit user action.
+  function showNotice(info: UpdateInfo) {
+    // Not while an update is downloading or waiting to be installed.
+    if (upd.phase === "downloading" || upd.phase === "ready") return;
+    if (sessionStorage.getItem(UPDATE_DISMISS_KEY) !== info.latest) update = info;
+  }
+
+  /// Manual update check, behind the Settings "Check for updates" button.
+  /// Never called at launch or on a timer.
   ///
   /// On a successful check that finds an update, we just show the
   /// banner — the installer is NOT downloaded automatically. The user
@@ -807,10 +818,6 @@
   </div>
 {/if}
 
-{#if update && update.update_available}
-  <UpdateBanner {update} {upd} {isMac} onaction={onUpdateClick} ondismiss={dismissUpdate} />
-{/if}
-
 <main class="shell">
   <!-- The topbar is the titlebar: empty space drags the window and
        double-click maximises. Windows gets our own controls on the right;
@@ -852,6 +859,9 @@
       {/if}
     </div>
   </header>
+  {#if update && update.update_available}
+    <UpdateBanner {update} {upd} {isMac} onaction={onUpdateClick} ondismiss={dismissUpdate} />
+  {/if}
 
   <section class="panes">
     <aside class="sidebar">

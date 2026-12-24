@@ -30,6 +30,7 @@ use crate::presets::read_exe_path;
 use crate::selection;
 use crate::settings::SettingsCommand;
 use crate::sub_enum::SubEnum;
+use crate::update::UpdateCommand;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -41,7 +42,7 @@ impl ToolsRootCommand {
     }
 
     fn build_children() -> Vec<IExplorerCommand> {
-        vec![
+        let mut out: Vec<IExplorerCommand> = vec![
             GrayscaleCommand::new().into(),
             OverlayCommand::new().into(),
             MergeCommand::new().into(),
@@ -50,7 +51,9 @@ impl ToolsRootCommand {
             MakeSquareCommand::new().into(),
             ModifyCommand::new().into(),
             SettingsCommand::new().into(),
-        ]
+        ];
+        out.extend(UpdateCommand::if_any());
+        out
     }
 }
 

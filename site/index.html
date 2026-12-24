@@ -65,7 +65,7 @@
         {
           "@type": "Question",
           "name": "Does anything get uploaded?",
-          "acceptedAnswer": { "@type": "Answer", "text": "No. There's no analytics, no telemetry, and the app makes zero outbound requests on its own. The only three network calls that exist are ones you click: the FFmpeg download, an update check, and the update download that follows it. Your files are only ever read from and written to the folder they live in." }
+          "acceptedAnswer": { "@type": "Answer", "text": "No. There's no analytics, no telemetry, and the app never sends anything about you or your files. The one thing it does online by itself is ask GitHub for the latest version number, at most once a week and only while converting something, so it can tell you about an update. You can switch that off in Settings. The FFmpeg download and installing an update only happen when you click. Your files are only ever read from and written to the folder they live in." }
         },
         {
           "@type": "Question",
@@ -385,12 +385,14 @@
               <h3 class="ld-faq-q">Does anything get uploaded?</h3>
               <div class="ld-faq-a">
                 <p>
-                  No. There's no analytics, no telemetry, and the app makes zero outbound requests
-                  on its own. It's a double-edged sword, because it means that I don't get
+                  No. There's no analytics, no telemetry, and the app never sends anything about
+                  you or your files. It's a double-edged sword, because it means that I don't get
                   information when/if the app crashes or misbehaves, but I wanted Offspring to be
-                  as non-intrusive as possible. The only three network calls that exist are ones
-                  you click: the FFmpeg download, an update check, and the update download that
-                  follows it. Your files are only ever read from and written to the folder they
+                  as non-intrusive as possible. The one thing it does online by itself is ask
+                  GitHub for the latest version number, at most once a week and only while
+                  converting something, so it can tell you about an update. You can switch that
+                  off in Settings. The FFmpeg download and installing an update only happen when
+                  you click. Your files are only ever read from and written to the folder they
                   live in.
                 </p>
               </div>
@@ -557,8 +559,8 @@
       }
     </script>
 
-    <!-- Analytics for THIS PAGE only — the app still makes zero outbound
-         requests on its own (see ../.github/SECURITY.md; the FAQ's "no
+    <!-- Analytics for THIS PAGE only — the app sends nothing about its
+         users (see ../.github/SECURITY.md; the FAQ's "no
          analytics" answer is about the app and stays true). PostHog on the
          shared Second March project, EU-hosted, cookieless (localStorage
          persistence, so no cross-site cookies and no consent banner),

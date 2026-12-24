@@ -15,8 +15,9 @@ a per-user Windows app that:
   Explorer.
 - Downloads FFmpeg from GitHub (BtbN/FFmpeg-Builds releases) on first
   run if the user opted in.
-- Checks GitHub Releases for new versions and offers to download +
-  install them via Inno Setup.
+- Checks GitHub Releases for new versions, when asked and at most once a
+  week during a conversion, and offers to download + install them via
+  Inno Setup.
 - Registers itself with the Windows shell so right-clicking a file
   shows an "Offspring" submenu.
 - Optionally registers a sparse-MSIX shell extension for Windows 11's
