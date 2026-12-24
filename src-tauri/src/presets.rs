@@ -673,6 +673,10 @@ pub struct Settings {
     /// dismissing it (either button) flips this to `Some(true)`.
     #[serde(default)]
     pub seen_macos_services_hint: Option<bool>,
+    /// Look for a new version once a week (see `update_notice`). On unless
+    /// this is `Some(false)`. Studio ignores it.
+    #[serde(default)]
+    pub check_updates: Option<bool>,
     /// Extension tools (auto-detect sequences, merge multi-select, …).
     /// See `ToolsSettings` for the per-tool knobs. Absent / partial JSON
     /// falls back to `ToolsSettings::default()` so old settings files
@@ -1144,7 +1148,7 @@ pub fn load_presets() -> Result<Vec<Preset>> {
 ///
 /// The temp file is a sibling (not `%TEMP%`) so the rename stays within
 /// one filesystem, which is what keeps it atomic.
-fn write_json_atomic(path: &std::path::Path, json: &str) -> Result<()> {
+pub fn write_json_atomic(path: &std::path::Path, json: &str) -> Result<()> {
     use std::io::Write as _;
 
     if let Some(dir) = path.parent() {

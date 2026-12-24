@@ -106,7 +106,8 @@ const _: () = assert!(
      Paste the second line of installer/.minisign/offspring.pub here."
 );
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct UpdateInfo {
     /// Running version from `CARGO_PKG_VERSION` (e.g. "0.2.0").
     pub current: String,
@@ -265,37 +266,45 @@ pub fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// The Settings button. Off the main thread, because it waits for GitHub.
 #[cfg(not(feature = "studio"))]
-#[tauri::command]
-pub fn check_for_updates() -> UpdateInfo {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    match fetch_latest() {
-        Ok(rel) if !rel.draft && !rel.prerelease && is_plausible_tag(&rel.tag_name) => {
-            let latest = rel.tag_name.trim_start_matches('v').to_string();
-            let update_available = is_newer(&latest, &current);
-            let installer_url = rel
-                .assets
-                .iter()
-                .find(|a| {
-                    is_installer_asset(&a.name)
-                        && is_trusted_asset_host(&a.browser_download_url)
-                })
-                .map(|a| a.browser_download_url.clone())
-                .unwrap_or_default();
-            UpdateInfo {
-                current,
-                latest,
-                update_available,
-                html_url: rel.html_url,
-                installer_url,
-                release_notes: rel.body,
-            }
+#[tauri::command(async)]
+pub fn check_for_updates(app: AppHandle) -> UpdateInfo {
+    match ask_github() {
+        Ok(info) => {
+            crate::update_notice::remember(&app, &info);
+            info
         }
-        _ => UpdateInfo {
-            current,
+        Err(_) => UpdateInfo {
+            current: env!("CARGO_PKG_VERSION").to_string(),
             ..Default::default()
         },
     }
+}
+
+/// Compare this version with the latest release.
+#[cfg(not(feature = "studio"))]
+pub fn ask_github() -> Result<UpdateInfo> {
+    let rel = fetch_latest()?;
+    if rel.draft || rel.prerelease || !is_plausible_tag(&rel.tag_name) {
+        bail!("the latest release isn't one to offer");
+    }
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let latest = rel.tag_name.trim_start_matches('v').to_string();
+    let installer_url = rel
+        .assets
+        .iter()
+        .find(|a| is_installer_asset(&a.name) && is_trusted_asset_host(&a.browser_download_url))
+        .map(|a| a.browser_download_url.clone())
+        .unwrap_or_default();
+    Ok(UpdateInfo {
+        update_available: is_newer(&latest, &current),
+        current,
+        latest,
+        html_url: rel.html_url,
+        installer_url,
+        release_notes: rel.body,
+    })
 }
 
 #[cfg(not(feature = "studio"))]
@@ -696,7 +705,7 @@ fn verify_installer_signature(file: &std::path::Path, _version: &str, url: &str)
 /// pre-release suffixes — the GitHub API already filters those via the
 /// `prerelease` flag.
 #[cfg(not(feature = "studio"))]
-fn is_newer(a: &str, b: &str) -> bool {
+pub fn is_newer(a: &str, b: &str) -> bool {
     parts(a) > parts(b)
 }
 

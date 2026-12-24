@@ -37,6 +37,7 @@ mod selection;
 mod settings;
 mod sub_enum;
 mod tools_root;
+mod update;
 mod util;
 
 /// Class IDs exposed to Windows. Must match the values in the three

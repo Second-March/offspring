@@ -203,6 +203,14 @@ pub fn spawn_settings() {
     report_spawn_failure(cmd.spawn(), &exe);
 }
 
+/// Open the app on the update it found.
+pub fn spawn_update() {
+    let Some(exe) = read_exe_path() else { return };
+    let mut cmd = Command::new(&exe);
+    cmd.arg("update");
+    report_spawn_failure(cmd.spawn(), &exe);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

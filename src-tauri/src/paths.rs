@@ -44,6 +44,13 @@ pub fn settings_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("settings.json"))
 }
 
+/// What the last look for a new version found. The Windows 11 menu reads it
+/// too, so it lives next to the presets.
+#[cfg(not(feature = "studio"))]
+pub fn update_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("update.json"))
+}
+
 pub fn ffmpeg_managed_path() -> Result<PathBuf> {
     // Windows: %LOCALAPPDATA%\Offspring\ffmpeg\bin\ffmpeg.exe
     //   (matches the upstream archive layout — top-level dir holds bin/)

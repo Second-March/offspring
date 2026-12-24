@@ -216,7 +216,54 @@ pub fn sync(presets: &[Preset], settings: &Settings) -> Result<()> {
     let (classes, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(CLASSES)
         .context("opening the user's file associations")?;
-    write_menus(&classes, &current_exe_string()?, presets, settings)
+    let exe = current_exe_string()?;
+    write_menus(&classes, &exe, presets, settings)?;
+    #[cfg(not(feature = "studio"))]
+    if let Some(update) = crate::update_notice::current(settings) {
+        set_update(&classes, &exe, Some(&update.latest));
+    }
+    Ok(())
+}
+
+/// Add, change or remove the line about a new version, leaving the rest of
+/// the menu alone: this runs in the middle of somebody's conversion. Does
+/// nothing while the Windows 11 menu is used instead, which has its own.
+#[cfg(not(feature = "studio"))]
+pub fn show_update(version: Option<&str>) {
+    if let (Ok(classes), Ok(exe)) = (
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(CLASSES, KEY_ALL_ACCESS),
+        current_exe_string(),
+    ) {
+        set_update(&classes, &exe, version);
+    }
+}
+
+#[cfg(not(feature = "studio"))]
+fn set_update(classes: &RegKey, exe: &str, version: Option<&str>) {
+    // Both flyouts, last in each: many people only ever open the presets.
+    // Explorer shows 16 rows at most, so a long list of presets hides it
+    // there. Better that than hiding one of the presets; Tools has room.
+    for (sub_key, key) in [(SUB_KEY_NAME_PRESETS, "99_update"), (SUB_KEY_NAME_TOOLS, "zz_update")] {
+        for sub_key in [sub_key.to_string(), format!("{sub_key}{SEVERAL}")] {
+            if classes.open_subkey(&sub_key).is_err() {
+                continue;
+            }
+            let Some(version) = version else {
+                let _ = classes.delete_subkey_all(format!(r"{sub_key}\shell\{key}"));
+                continue;
+            };
+            let row = Row {
+                key: key.into(),
+                // Same words as the Windows 11 menu (shell-ext/src/update.rs).
+                label: format!("Update available ({version})"),
+                icon: Some(format!("{exe},0")),
+                args: "update".into(),
+                entry: Entry::Visual,
+            };
+            // No filter: it belongs wherever the flyout itself shows.
+            let _ = write_row(classes, &sub_key, &row, None, exe);
+        }
+    }
 }
 
 const CLASSES: &str = r"Software\Classes";
@@ -587,6 +634,38 @@ mod tests {
             command,
             format!(r#""C:\o\offspring.exe" preset --id {} "%1""#, &first[3..])
         );
+    }
+
+    #[test]
+    #[cfg(not(feature = "studio"))]
+    fn the_update_line_comes_and_goes_by_itself() {
+        let c = written("update");
+        let flyouts = [
+            (SUB_KEY_NAME_PRESETS.to_string(), "99_update"),
+            (format!("{SUB_KEY_NAME_PRESETS}{SEVERAL}"), "99_update"),
+            (SUB_KEY_NAME_TOOLS.to_string(), "zz_update"),
+            (format!("{SUB_KEY_NAME_TOOLS}{SEVERAL}"), "zz_update"),
+        ];
+        let before: Vec<_> = flyouts.iter().map(|(f, _)| c.rows(f)).collect();
+        for version in ["0.7.0", "0.8.0"] {
+            set_update(&c.0, r"C:\o\offspring.exe", Some(version));
+            for ((flyout, key), before) in flyouts.iter().zip(&before) {
+                let rows = c.rows(flyout);
+                assert_eq!(rows.last().unwrap(), key);
+                assert_eq!(&rows[..rows.len() - 1], before);
+                let row = format!(r"{flyout}\shell\{key}");
+                assert_eq!(c.value(&row, "MUIVerb").unwrap(), format!("Update available ({version})"));
+                assert_eq!(c.value(&row, "AppliesTo"), None);
+                assert_eq!(c.value(&format!(r"{row}\command"), "").unwrap(), r#""C:\o\offspring.exe" update"#);
+            }
+        }
+        set_update(&c.0, "o.exe", None);
+        assert_eq!(flyouts.iter().map(|(f, _)| c.rows(f)).collect::<Vec<_>>(), before);
+
+        // With the Windows 11 menu on there is nothing here to add it to.
+        remove_menus(&c.0);
+        set_update(&c.0, "o.exe", Some("0.7.0"));
+        assert!(c.0.open_subkey(SUB_KEY_NAME_PRESETS).is_err());
     }
 
     #[test]

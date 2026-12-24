@@ -20,6 +20,7 @@ use crate::child::ChildCommand;
 use crate::presets::{load_presets, read_exe_path};
 use crate::selection;
 use crate::sub_enum::SubEnum;
+use crate::update::UpdateCommand;
 use crate::util::cotaskmem_wstr;
 
 #[implement(IExplorerCommand)]
@@ -37,6 +38,7 @@ impl PresetsRootCommand {
             .map(|p| ChildCommand::new_preset(p).into())
             .collect();
         out.push(ChildCommand::new_custom().into());
+        out.extend(UpdateCommand::if_any());
         out
     }
 }

@@ -109,6 +109,9 @@ export interface Settings {
    *  discovered service providers by default, so without this nudge
    *  the right-click flow looks broken on first launch. */
   seen_macos_services_hint?: boolean | null;
+  /** Look for a new version once a week, while converting. On unless this
+   *  is `false`. Studio ignores it. */
+  check_updates?: boolean | null;
   /** Extension tools: auto-sequence detection, merge, etc. Always present
    *  — Rust fills in defaults for missing fields when loading old settings. */
   tools?: ToolsSettings;

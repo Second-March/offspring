@@ -69,12 +69,13 @@ Standard:
 
 | When | Where | Why |
 |---|---|---|
+| At most once a week, while a conversion is running, unless **Settings → Look for a new version once a week** is switched off | `https://api.github.com/repos/second-march/offspring/releases/latest` | Finds out whether there is a newer version, and if so adds an "Update available" line to the right-click menu. This is the only request made without a click. It is the same one as the manual check below: GitHub sees the PC's IP address and the running version in the `User-Agent` header, and nothing about the user or their files. After a failed attempt it tries again no sooner than six hours later. Nothing is downloaded. See `src-tauri/src/update_notice.rs`. |
 | When the user clicks **Settings → Check for updates** | `https://api.github.com/repos/second-march/offspring/releases/latest` | Update check. Failures surface as "couldn't reach the update server" only on the manual path. The request carries the running version in the `User-Agent` header for release-page traffic stats; no other identifying data. |
 | When the user clicks **Download** in the update banner that follows a successful check | GitHub-owned download host (one of `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) | Downloads the installer .exe and its `.minisig` sidecar. Refuses to fetch from any other host. |
 | When the user clicks **Download FFmpeg** (offered in Settings, and in the progress window when a conversion finds no FFmpeg) | Windows: the release's `checksums.sha256` manifest at `https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/`, followed by the `win64-gpl` asset that manifest names (the filename carries the upstream version, so it is read from the manifest rather than hardcoded — see `select_win_asset` in `bootstrap.rs`). macOS: `https://evermeet.cx/ffmpeg/info/{ffmpeg,ffprobe}/release` followed by the versioned `.zip` URL each info document points to. | FFmpeg + FFprobe, installed under the per-user data folder. Nothing is fetched if FFmpeg is already on `PATH` or a path is set in Settings, unless the user asks for a fresh copy. |
 
-That's the complete list. **No traffic at launch, no background
-pings, no scheduled checks**, no crash reports, no usage stats, no third-party SDKs, no
+That's the complete list. **No traffic at launch, nothing running in
+the background, no scheduled tasks**, no crash reports, no usage stats, no third-party SDKs, no
 remote config, no A/B tests. The in-app debug log lives only on the
 user's machine (Windows: `%LOCALAPPDATA%\Offspring\debug.log`; macOS:
 `~/Library/Application Support/Offspring/debug.log`) and is never

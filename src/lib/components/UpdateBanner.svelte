@@ -70,6 +70,7 @@
 
 <style>
   .update-banner {
+    flex: none;
     display: flex;
     align-items: center;
     gap: 10px;
